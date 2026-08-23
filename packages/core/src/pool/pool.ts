@@ -16,6 +16,25 @@ export interface PoolOptions extends ConnectInput {
   idleTimeoutMs?: number;
   /** op_ping each connection on acquire; discard & replace if it fails. Default true. */
   validateOnAcquire?: boolean;
+  /**
+   * What happens to a connection's statement cache when it returns to the
+   * pool:
+   *  - `'keep'` (default): cached prepared statements survive checkouts —
+   *    each physical connection converges on the app's hot statement set, so
+   *    later borrowers reuse warm statements (one round trip, no re-prepare);
+   *  - `'clear-on-release'`: the cache is emptied at every release and the
+   *    server handles are freed (DDL-friendly; the price is a re-prepare for
+   *    every statement on the next checkout). How the unpinning actually
+   *    works: while compiled statements exist, their attachment REFUSES to
+   *    give up its relation locks, so DDL elsewhere blocks for its whole
+   *    lock wait ("object in use"). Freeing them makes the attachment yield
+   *    on demand — a WAITING `recreate`/`alter`/`drop` (any `wait`,
+   *    including the 10s default) then proceeds in milliseconds. A
+   *    `wait: false` DDL never asks the holder to yield and may still
+   *    report "object in use"; only disconnection releases everything
+   *    unconditionally.
+   */
+  statementCache?: 'keep' | 'clear-on-release';
 }
 
 export interface PoolStats {
@@ -39,7 +58,10 @@ interface Waiter {
 /**
  * A pool of Firebird connections. Each pooled connection is a full
  * `Attachment` with its own statement cache, so warm statements survive
- * across `acquire`/`release` cycles for a given physical connection.
+ * across `acquire`/`release` cycles for a given physical connection —
+ * unless `statementCache: 'clear-on-release'` opts out (DDL-friendly mode).
+ * Acquire is LIFO (most recently released first), so the warmest cache is
+ * always the one handed out next.
  */
 export class Pool {
   private readonly idle: IdleEntry[] = [];
@@ -50,6 +72,7 @@ export class Pool {
   private readonly acquireTimeoutMs: number;
   private readonly idleTimeoutMs: number;
   private readonly validateOnAcquire: boolean;
+  private readonly statementCacheMode: 'keep' | 'clear-on-release';
   private pendingCreates = 0;
   private closed = false;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -60,6 +83,7 @@ export class Pool {
     this.acquireTimeoutMs = options.acquireTimeoutMs ?? 30_000;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 60_000;
     this.validateOnAcquire = options.validateOnAcquire ?? true;
+    this.statementCacheMode = options.statementCache ?? 'keep';
   }
 
   /** Physical connections that exist or are being created. */
@@ -174,13 +198,23 @@ export class Pool {
       void conn.disconnect().catch(() => undefined);
       return;
     }
+    const clear = this.statementCacheMode === 'clear-on-release';
     const waiter = this.waiters.shift();
     if (waiter) {
+      // Hand-off to a waiter: drop the entries now — the deferred frees ride
+      // the first packet the next borrower sends (zero extra round trips).
+      if (clear) conn.session.cache?.clear();
       clearTimeout(waiter.timer);
       this.inUse.add(conn);
       waiter.resolve(conn);
       return;
     }
+    // Parking idle: flush the frees NOW (one background ping). A parked
+    // connection sends no packets, so merely queueing the frees would keep
+    // the server handles — and their metadata pins — alive until the next
+    // checkout, defeating the mode's purpose. The op lock serializes this
+    // ping before whatever the next acquirer runs.
+    if (clear) void conn.clearStatementCache().catch(() => undefined);
     this.idle.push({ conn, since: Date.now() });
   }
 

@@ -554,9 +554,18 @@ await pool.close();          // or: await using pool = await createPool({ … })
 ```
 
 Each pooled connection is a full `Attachment` with its own statement cache, so
-warm statements survive across acquire/release. The pool enforces `max`
-concurrency, validates connections with `op_ping` on borrow, evicts idle
-connections down to `min`, and times out `acquire` when saturated.
+warm statements survive across acquire/release (acquire is LIFO — the warmest
+connection is handed out next). The pool enforces `max` concurrency, validates
+connections with `op_ping` on borrow, evicts idle connections down to `min`,
+and times out `acquire` when saturated.
+
+For DDL-heavy deployments (apps that migrate themselves, admin tools),
+`statementCache: 'clear-on-release'` frees each connection's cached statements
+at every release: an idle pool member then yields its metadata locks on demand,
+so a *waiting* `recreate`/`alter`/`drop` from any other connection proceeds in
+milliseconds instead of blocking for its whole lock wait. The price is a
+re-prepare per statement on the next checkout — keep the default (`'keep'`)
+for hot OLTP pools.
 
 For parallel work, `pool.map` runs a function over items across connections
 with bounded concurrency (results in input order):

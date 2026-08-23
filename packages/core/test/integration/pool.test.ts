@@ -194,3 +194,57 @@ describe('connection pool (Firebird 5)', () => {
     );
   });
 });
+
+describe("statementCache: 'clear-on-release' (Firebird 5)", () => {
+  it('keep (default) pins metadata across checkouts; clear-on-release does not', async () => {
+    const dbPath = nextDatabasePath(fb5.port);
+    const seed = await createDatabase({ ...FB_BASE, port: fb5.port, database: dbPath });
+    await seed.execute('create table t_sc_mode (id integer)');
+    await seed.disconnect();
+
+    // Metadata pins only bite ACROSS attachments (an attachment's own cached
+    // statements don't block its own DDL), so the DDL runs on a separate
+    // direct connection while the pool's idle member holds the cached SELECT.
+    // A live compiled statement makes its attachment REFUSE to yield its
+    // relation locks — a waiting DDL blocks for its whole lock wait. Freeing
+    // the statements makes the attachment yield ON DEMAND, so a waiting DDL
+    // proceeds in milliseconds (nowait DDL never asks, so wait:2 is the
+    // deterministic probe here).
+    const ddlConn = await (await import('../../src/index.js')).connect({ ...FB_BASE, port: fb5.port, database: dbPath });
+    const recreate = () =>
+      ddlConn.transaction((tx) => tx.execute('recreate table t_sc_mode (id integer)'), { wait: 2 });
+
+    // Default 'keep': the cached SELECT survives the release inside the idle
+    // pool member — DDL elsewhere times out even though the pool is idle.
+    const keep = await createPool({ ...FB_BASE, port: fb5.port, database: dbPath, max: 1 });
+    try {
+      await keep.query('select * from t_sc_mode');
+      await expect(recreate()).rejects.toThrow(/in use|lock conflict|lock time-out/i);
+      // The documented remedy unblocks it.
+      await keep.clearStatementCaches();
+      await recreate();
+    } finally {
+      await keep.close();
+    }
+
+    // 'clear-on-release': the release itself frees the handles, so the same
+    // flow's DDL on the other connection succeeds without manual clearing.
+    const clearing = await createPool({
+      ...FB_BASE,
+      port: fb5.port,
+      database: dbPath,
+      max: 1,
+      statementCache: 'clear-on-release',
+    });
+    try {
+      await clearing.query('select * from t_sc_mode');
+      await recreate();
+      // Still fully usable afterwards (statements simply re-prepare).
+      expect(await clearing.query('select count(*) as n from t_sc_mode')).toEqual([{ N: 0 }]);
+    } finally {
+      await clearing.close();
+      await ddlConn.disconnect();
+      await dropDatabaseAt(fb5.port, dbPath);
+    }
+  }, HOOK_TIMEOUT);
+});
