@@ -51,7 +51,7 @@ export function App() {
   useEffect(() => setEditingOffline(false), [active]);
   /** Bumped when a server's handshake config changes — remounts panels so they reconnect. */
   const [nonce, setNonce] = useState(0);
-  const updateConfig = async (patch: { wireCompression?: boolean; charset?: string; charsetNoneEncoding?: string; role?: string; statementCache?: 'keep' | 'clear-on-release' }) => {
+  const updateConfig = async (patch: { wireCompression?: boolean; charset?: string; charsetNoneEncoding?: string; relabelIso88591?: boolean; role?: string; statementCache?: 'keep' | 'clear-on-release' }) => {
     const { server } = await api.updateServer(active, patch);
     setServers((prev) => prev.map((s) => (s.id === server.id ? server : s)));
     setNonce((n) => n + 1); // config applies on reconnect — remount all panels
@@ -180,14 +180,22 @@ function StmtCachePicker({ value, onChange }: { value: 'keep' | 'clear-on-releas
   );
 }
 
+const RELABEL_TITLE =
+  'Mislabeled-legacy toggle: columns DECLARED ISO8859_1 are decoded/encoded as win1252 via a transliteration page ' +
+  '(driver option: transliterations). For databases labeled ISO8859_1 whose bytes were written by Windows/Delphi ' +
+  'software — Delphi renders through CP1252 regardless of the label, so € and smart quotes live as win1252 bytes ' +
+  'inside "ISO8859_1" columns. Without it those decode as invisible C1 controls. Applied on (re)connect.';
+
 /**
  * Charset picker: connection charset + (for NONE) how raw bytes are
- * transcoded — preset encodings or a custom iconv-lite name.
+ * transcoded — preset encodings or a custom name (transliteration pages
+ * first, iconv-lite fallback) — plus the ISO8859_1⇢win1252 relabel toggle.
  */
-function CharsetPicker({ charset, noneEncoding, onChange }: {
+function CharsetPicker({ charset, noneEncoding, relabel, onChange }: {
   charset: string;
   noneEncoding: string;
-  onChange: (charset: string, noneEncoding: string) => void;
+  relabel: boolean;
+  onChange: (charset: string, noneEncoding: string, relabel: boolean) => void;
 }) {
   const [customMode, setCustomMode] = useState(!NONE_PRESETS.includes(noneEncoding));
   return (
@@ -196,7 +204,7 @@ function CharsetPicker({ charset, noneEncoding, onChange }: {
         style={{ maxWidth: 110 }}
         title="Connection charset (lc_ctype). NONE = raw bytes, decoded client-side by the transcoder."
         value={charset}
-        onChange={(e) => onChange(e.target.value, noneEncoding)}
+        onChange={(e) => onChange(e.target.value, noneEncoding, relabel)}
       >
         {CHARSETS.map((c) => <option key={c} value={c}>{c}</option>)}
       </select>
@@ -206,18 +214,18 @@ function CharsetPicker({ charset, noneEncoding, onChange }: {
           {customMode ? (
             <input
               style={{ maxWidth: 110 }}
-              placeholder="iconv name (cp437…)"
+              placeholder="page/iconv name"
               value={noneEncoding}
-              onChange={(e) => onChange(charset, e.target.value)}
+              onChange={(e) => onChange(charset, e.target.value, relabel)}
             />
           ) : (
             <select
               style={{ maxWidth: 110 }}
-              title="Transcoder for CHARSET NONE bytes — the legacy-database escape hatch (win1252 covers €, smart quotes, em dashes)."
+              title="Transcoder for CHARSET NONE bytes — the legacy-database escape hatch (win1252 covers €, smart quotes, em dashes; served by the driver's built-in page)."
               value={noneEncoding}
               onChange={(e) => {
                 if (e.target.value === '__custom') setCustomMode(true);
-                else onChange(charset, e.target.value);
+                else onChange(charset, e.target.value, relabel);
               }}
             >
               {NONE_PRESETS.map((p) => <option key={p} value={p}>{p}</option>)}
@@ -226,6 +234,10 @@ function CharsetPicker({ charset, noneEncoding, onChange }: {
           )}
         </span>
       )}
+      <label className="unit" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer', whiteSpace: 'nowrap' }} title={RELABEL_TITLE}>
+        <input type="checkbox" style={{ width: 'auto' }} checked={relabel} onChange={(e) => onChange(charset, noneEncoding, e.target.checked)} />
+        ISO8859_1 ⇢ win1252
+      </label>
     </>
   );
 }
@@ -233,7 +245,7 @@ function CharsetPicker({ charset, noneEncoding, onChange }: {
 function AddServer({ onAdd }: { onAdd: (cfg: any) => void }) {
   const [f, setF] = useState({ label: 'Custom', host: '127.0.0.1', port: 3050, database: '', user: 'SYSDBA', password: 'masterkey' });
   const [zlib, setZlib] = useState(false);
-  const [cs, setCs] = useState({ charset: 'NONE', enc: 'win1252' });
+  const [cs, setCs] = useState({ charset: 'NONE', enc: 'win1252', relabel: false });
   const [role, setRole] = useState('');
   const [stmtCache, setStmtCache] = useState<'keep' | 'clear-on-release'>('keep');
   const set = (k: string) => (e: any) => setF({ ...f, [k]: e.target.value });
@@ -248,13 +260,13 @@ function AddServer({ onAdd }: { onAdd: (cfg: any) => void }) {
         <input style={{ maxWidth: 110 }} placeholder="user" value={f.user} onChange={set('user')} />
         <input style={{ maxWidth: 130 }} placeholder="password" type="password" value={f.password} onChange={set('password')} />
         <input style={{ maxWidth: 110 }} placeholder="role (optional)" value={role} onChange={(e) => setRole(e.target.value)} title="SQL role sent at attach (DPB), e.g. RDB$ADMIN" />
-        <CharsetPicker charset={cs.charset} noneEncoding={cs.enc} onChange={(charset, enc) => setCs({ charset, enc })} />
+        <CharsetPicker charset={cs.charset} noneEncoding={cs.enc} relabel={cs.relabel} onChange={(charset, enc, relabel) => setCs({ charset, enc, relabel })} />
         <label className="unit" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer', whiteSpace: 'nowrap' }}>
           <input type="checkbox" style={{ width: 'auto' }} checked={zlib} onChange={(e) => setZlib(e.target.checked)} />
           zlib compression
         </label>
         <StmtCachePicker value={stmtCache} onChange={setStmtCache} />
-        <button className="btn" onClick={() => onAdd({ ...f, port: Number(f.port), wireCompression: zlib, charset: cs.charset, charsetNoneEncoding: cs.enc, role: role.trim() || undefined, statementCache: stmtCache })}>Connect</button>
+        <button className="btn" onClick={() => onAdd({ ...f, port: Number(f.port), wireCompression: zlib, charset: cs.charset, charsetNoneEncoding: cs.enc, relabelIso88591: cs.relabel, role: role.trim() || undefined, statementCache: stmtCache })}>Connect</button>
       </div>
       <div className="note">
         Read/write, wide open — points at whatever database you give it. Compression needs the server to allow it
@@ -272,7 +284,7 @@ function AddServer({ onAdd }: { onAdd: (cfg: any) => void }) {
  */
 function EditServer({ cfg, onSave }: { cfg: ServerCfg; onSave: (patch: any) => void }) {
   const [f, setF] = useState({ label: cfg.label, host: cfg.host, port: String(cfg.port), database: cfg.database, user: cfg.user, password: '' });
-  const [cs, setCs] = useState({ charset: cfg.charset ?? 'NONE', enc: cfg.charsetNoneEncoding ?? 'win1252' });
+  const [cs, setCs] = useState({ charset: cfg.charset ?? 'NONE', enc: cfg.charsetNoneEncoding ?? 'win1252', relabel: !!cfg.relabelIso88591 });
   const [role, setRole] = useState(cfg.role ?? '');
   const [zlib, setZlib] = useState(!!cfg.wireCompression);
   const [stmtCache, setStmtCache] = useState<'keep' | 'clear-on-release'>(cfg.statementCache ?? 'keep');
@@ -289,7 +301,7 @@ function EditServer({ cfg, onSave }: { cfg: ServerCfg; onSave: (patch: any) => v
         <input style={{ flex: 1, minWidth: 200 }} placeholder="/path/to/db.fdb" value={f.database} onChange={set('database')} disabled={locked} title={lockTitle} />
         <input style={{ maxWidth: 110 }} placeholder="user" value={f.user} onChange={set('user')} disabled={locked} title={lockTitle} />
         <input style={{ maxWidth: 150 }} placeholder="password (unchanged)" type="password" value={f.password} onChange={set('password')} disabled={locked} title={lockTitle ?? 'Leave empty to keep the current password'} />
-        <CharsetPicker charset={cs.charset} noneEncoding={cs.enc} onChange={(charset, enc) => setCs({ charset, enc })} />
+        <CharsetPicker charset={cs.charset} noneEncoding={cs.enc} relabel={cs.relabel} onChange={(charset, enc, relabel) => setCs({ charset, enc, relabel })} />
         <input style={{ maxWidth: 110 }} placeholder="role (optional)" value={role} onChange={(e) => setRole(e.target.value)} title="SQL role sent at attach (DPB), e.g. RDB$ADMIN" />
         <label className="unit" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer', whiteSpace: 'nowrap' }}>
           <input type="checkbox" style={{ width: 'auto' }} checked={zlib} onChange={(e) => setZlib(e.target.checked)} />
@@ -305,6 +317,7 @@ function EditServer({ cfg, onSave }: { cfg: ServerCfg; onSave: (patch: any) => v
                 label: f.label,
                 charset: cs.charset,
                 charsetNoneEncoding: cs.enc,
+                relabelIso88591: cs.relabel,
                 role: role.trim(),
                 wireCompression: zlib,
                 statementCache: stmtCache,
@@ -339,12 +352,12 @@ function InfoPanel({ id, onDisconnect, onToggleCompression, onUpdateConfig }: {
   id: string;
   onDisconnect: () => void;
   onToggleCompression: (want: boolean) => void;
-  onUpdateConfig: (patch: { charset?: string; charsetNoneEncoding?: string; role?: string; statementCache?: 'keep' | 'clear-on-release' }) => void;
+  onUpdateConfig: (patch: { charset?: string; charsetNoneEncoding?: string; relabelIso88591?: boolean; role?: string; statementCache?: 'keep' | 'clear-on-release' }) => void;
 }) {
   const [info, setInfo] = useState<ServerInfo | null>(null);
   const [err, setErr] = useState<string | null>(null);
   /** Non-null while the connect-settings editor is open (draft values). */
-  const [csEdit, setCsEdit] = useState<{ charset: string; enc: string; role: string } | null>(null);
+  const [csEdit, setCsEdit] = useState<{ charset: string; enc: string; relabel: boolean; role: string } | null>(null);
   useEffect(() => {
     setInfo(null);
     setErr(null);
@@ -388,7 +401,7 @@ function InfoPanel({ id, onDisconnect, onToggleCompression, onUpdateConfig }: {
           <span>
             {csEdit ? (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <CharsetPicker charset={csEdit.charset} noneEncoding={csEdit.enc} onChange={(charset, enc) => setCsEdit({ ...csEdit, charset, enc })} />
+                <CharsetPicker charset={csEdit.charset} noneEncoding={csEdit.enc} relabel={csEdit.relabel} onChange={(charset, enc, relabel) => setCsEdit({ ...csEdit, charset, enc, relabel })} />
                 <input
                   style={{ maxWidth: 110 }}
                   placeholder="role (optional)"
@@ -398,7 +411,7 @@ function InfoPanel({ id, onDisconnect, onToggleCompression, onUpdateConfig }: {
                 />
                 <a
                   style={{ color: 'var(--accent-2)', cursor: 'pointer', fontSize: 11 }}
-                  onClick={() => onUpdateConfig({ charset: csEdit.charset, charsetNoneEncoding: csEdit.enc, role: csEdit.role.trim() })}
+                  onClick={() => onUpdateConfig({ charset: csEdit.charset, charsetNoneEncoding: csEdit.enc, relabelIso88591: csEdit.relabel, role: csEdit.role.trim() })}
                 >
                   apply & reconnect
                 </a>
@@ -408,14 +421,19 @@ function InfoPanel({ id, onDisconnect, onToggleCompression, onUpdateConfig }: {
               <>
                 {info.config.charset ?? 'NONE'}
                 {(info.config.charset ?? 'NONE') === 'NONE' && (
-                  <span className="badge on" style={{ marginLeft: 6 }} title="CHARSET NONE bytes are transcoded client-side with this encoding.">
+                  <span className="badge on" style={{ marginLeft: 6 }} title="CHARSET NONE bytes are transcoded client-side with this encoding (win1252 = the driver's built-in page).">
                     ⇢ {info.config.charsetNoneEncoding ?? 'win1252'}
+                  </span>
+                )}
+                {info.config.relabelIso88591 && (
+                  <span className="badge on" style={{ marginLeft: 6 }} title={RELABEL_TITLE}>
+                    ISO8859_1 ⇢ win1252
                   </span>
                 )}{' '}
                 <a
                   style={{ color: 'var(--accent-2)', cursor: 'pointer', fontSize: 11, fontFamily: 'inherit' }}
                   title="Charset and role are connect-time (DPB) settings — changing them reconnects this server."
-                  onClick={() => setCsEdit({ charset: info.config.charset ?? 'NONE', enc: info.config.charsetNoneEncoding ?? 'win1252', role: info.config.role ?? '' })}
+                  onClick={() => setCsEdit({ charset: info.config.charset ?? 'NONE', enc: info.config.charsetNoneEncoding ?? 'win1252', relabel: !!info.config.relabelIso88591, role: info.config.role ?? '' })}
                 >
                   change
                 </a>

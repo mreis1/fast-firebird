@@ -14,7 +14,7 @@ const app = Fastify({ logger: false, bodyLimit: 24 * 1024 * 1024 });
 
 /** Strip secrets before sending a server config to the browser. */
 function publicConfig(c: ServerConfig) {
-  return { id: c.id, label: c.label, host: c.host, port: c.port, database: c.database, user: c.user, role: c.role || undefined, version: c.version, builtin: isBuiltinServer(c.id), connected: isConnected(c.id), wireCompression: c.wireCompression ?? false, charset: (c.charset ?? 'NONE').toUpperCase(), charsetNoneEncoding: c.charsetNoneEncoding ?? 'win1252', statementCache: c.statementCache ?? 'keep' };
+  return { id: c.id, label: c.label, host: c.host, port: c.port, database: c.database, user: c.user, role: c.role || undefined, version: c.version, builtin: isBuiltinServer(c.id), connected: isConnected(c.id), wireCompression: c.wireCompression ?? false, charset: (c.charset ?? 'NONE').toUpperCase(), charsetNoneEncoding: c.charsetNoneEncoding ?? 'win1252', relabelIso88591: c.relabelIso88591 ?? false, statementCache: c.statementCache ?? 'keep' };
 }
 
 /** Minimal SSE helper over the raw Node response. Returns send/close. */
@@ -56,7 +56,7 @@ app.delete('/api/servers/:id', async (req, reply) => {
 // editable on custom servers — built-ins are pinned to the docker matrix.
 app.post('/api/servers/:id/config', async (req, reply) => {
   const { id } = req.params as { id: string };
-  const body = req.body as { wireCompression?: boolean; charset?: string; charsetNoneEncoding?: string; role?: string; label?: string; host?: string; port?: number | string; database?: string; user?: string; password?: string; statementCache?: string };
+  const body = req.body as { wireCompression?: boolean; charset?: string; charsetNoneEncoding?: string; relabelIso88591?: boolean; role?: string; label?: string; host?: string; port?: number | string; database?: string; user?: string; password?: string; statementCache?: string };
   try {
     const patch: Record<string, unknown> = {};
     if (body.wireCompression !== undefined) patch.wireCompression = !!body.wireCompression;
@@ -68,6 +68,7 @@ app.post('/api/servers/:id/config', async (req, reply) => {
     }
     if (body.charset !== undefined) patch.charset = String(body.charset).toUpperCase();
     if (body.charsetNoneEncoding !== undefined) patch.charsetNoneEncoding = String(body.charsetNoneEncoding);
+    if (body.relabelIso88591 !== undefined) patch.relabelIso88591 = !!body.relabelIso88591;
     if (body.role !== undefined) patch.role = String(body.role).trim();
     if (body.label !== undefined && String(body.label).trim()) patch.label = String(body.label).trim();
     const identity: Record<string, unknown> = {};

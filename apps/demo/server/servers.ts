@@ -1,4 +1,4 @@
-import { connect, createDatabase, createPool, type Attachment, type Pool } from '@fast-firebird/core';
+import { connect, createDatabase, createPool, defineSingleBytePage, win1252, type Attachment, type CharsetPage, type Pool } from '@fast-firebird/core';
 import { drizzle, type FirebirdDatabase } from '@fast-firebird/drizzle';
 import nfb2 from 'node-firebird-2-ext';
 
@@ -26,10 +26,20 @@ export interface ServerConfig {
   /** Connection charset (lc_ctype). Default NONE — the legacy-db demo scenario. */
   charset?: string;
   /**
-   * How CHARSET NONE bytes are decoded/encoded (iconv-lite name). Only used
-   * when charset is NONE. Default win1252 — the classic legacy-Delphi preset.
+   * How CHARSET NONE bytes are decoded/encoded. Only used when charset is
+   * NONE. Default win1252 — the classic legacy-Delphi preset, served by the
+   * driver's built-in zero-dependency page; other names resolve through
+   * transliteration pages first, then iconv-lite.
    */
   charsetNoneEncoding?: string;
+  /**
+   * Mislabeled-legacy toggle: decode/encode columns DECLARED ISO8859_1 as
+   * win1252 via a transliteration page claiming the ISO8859_1 name. For
+   * databases labeled ISO8859_1 whose bytes were written by Windows/Delphi
+   * software (which renders through CP1252 regardless of the label), so €
+   * and smart quotes stored as win1252 bytes survive. Applied on (re)connect.
+   */
+  relabelIso88591?: boolean;
   /** SQL role sent at attach (DPB), e.g. RDB$ADMIN. */
   role?: string;
   /**
@@ -80,6 +90,20 @@ export function addServer(cfg: Omit<ServerConfig, 'id'> & { id?: string }): Serv
   return full;
 }
 
+/**
+ * ISO8859_1-declared columns re-labeled as win1252 (built once, shared —
+ * the driver caches page lookups per transliterations array instance).
+ */
+let isoAsWin1252: CharsetPage | undefined;
+function relabelPages(): CharsetPage[] {
+  if (!isoAsWin1252) {
+    let table = '';
+    for (let b = 0; b < 256; b++) table += win1252.decode(Buffer.from([b]));
+    isoAsWin1252 = defineSingleBytePage('ISO8859_1', table);
+  }
+  return [isoAsWin1252];
+}
+
 /** The one place demo connection options are built — every lane uses this. */
 export function connectOptsFor(config: ServerConfig) {
   const charset = (config.charset ?? 'NONE').toUpperCase();
@@ -93,6 +117,8 @@ export function connectOptsFor(config: ServerConfig) {
     encoding: charset,
     // The transcoder only applies to CHARSET NONE columns/connections.
     charsetNoneEncoding: charset === 'NONE' ? (config.charsetNoneEncoding || 'win1252') : undefined,
+    // Mislabeled-legacy toggle: ISO8859_1-declared columns decoded as win1252.
+    transliterations: config.relabelIso88591 ? relabelPages() : undefined,
     wireCompression: config.wireCompression ?? false,
   };
 }

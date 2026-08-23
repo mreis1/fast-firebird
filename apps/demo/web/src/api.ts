@@ -16,8 +16,10 @@ export interface ServerCfg {
   wireCompression?: boolean;
   /** Connection charset (lc_ctype), e.g. NONE, UTF8, WIN1252. */
   charset?: string;
-  /** Transcoder for CHARSET NONE bytes (iconv-lite name, e.g. win1252). */
+  /** Transcoder for CHARSET NONE bytes (e.g. win1252 — the driver's built-in page; other names fall back to iconv-lite). */
   charsetNoneEncoding?: string;
+  /** Mislabeled-legacy toggle: decode ISO8859_1-DECLARED columns as win1252 via a transliteration page. */
+  relabelIso88591?: boolean;
   /** SQL role sent at attach, e.g. RDB$ADMIN. */
   role?: string;
   /** Pool release behavior for cached statements: keep them warm (default) or free them (DDL-friendly). */
@@ -164,7 +166,7 @@ export const api = {
   addServer: (cfg: Partial<ServerCfg> & { password?: string }) => json<{ server: ServerCfg }>('/api/servers', cfg),
   deleteServer: (id: string) => json<{ removed: string }>(`/api/servers/${id}`, undefined, 'DELETE'),
   connectServer: (id: string) => json<{ id: string; connected: boolean }>(`/api/servers/${id}/connect`, {}),
-  updateServer: (id: string, patch: { wireCompression?: boolean; charset?: string; charsetNoneEncoding?: string; role?: string; label?: string; host?: string; port?: number; database?: string; user?: string; password?: string; statementCache?: 'keep' | 'clear-on-release' }) =>
+  updateServer: (id: string, patch: { wireCompression?: boolean; charset?: string; charsetNoneEncoding?: string; relabelIso88591?: boolean; role?: string; label?: string; host?: string; port?: number; database?: string; user?: string; password?: string; statementCache?: 'keep' | 'clear-on-release' }) =>
     json<{ server: ServerCfg }>(`/api/servers/${id}/config`, patch),
   disconnectServer: (id: string) => json<{ id: string; connected: boolean }>(`/api/servers/${id}/disconnect`, {}),
   info: (id: string) => json<ServerInfo>(`/api/servers/${id}/info`),

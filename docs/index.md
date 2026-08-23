@@ -34,7 +34,7 @@ features:
     details: Eager by default, lazy per column on request, 64KB segments with deep pipelining, partial reads with resume, read-ahead for streams. 21–152× faster than legacy drivers on blob workloads.
   - icon: 🌐
     title: The full type system
-    details: DECFLOAT(16/34), INT128, TIMESTAMP/TIME WITH TIME ZONE with the zone preserved, exact NUMERIC scaling, and a charset layer resolved at prepare time — including legacy CHARSET NONE databases.
+    details: DECFLOAT(16/34), INT128, TIMESTAMP/TIME WITH TIME ZONE with the zone preserved, exact NUMERIC scaling, and a charset layer resolved at prepare time — including legacy CHARSET NONE databases, a byte-faithful built-in win1252 codec, and pluggable transliteration pages for mislabeled or exotic codepages.
   - icon: 🔬
     title: Tested against real servers
     details: 1158 core + 90 Drizzle tests run in CI against a real Firebird 3/4/5/6 container matrix — byte-exact blob checks, exact round-trip assertions, error-path connection reuse.
