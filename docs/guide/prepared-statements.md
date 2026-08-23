@@ -29,9 +29,24 @@ await stmt.close();
 ```
 
 ::: warning Metadata-lock caveat (standard Firebird behavior)
-A prepared statement — cached or pinned — holds existence locks on the objects
-it references, so DDL on those tables from *other* connections waits until the
-statement is released. DDL executed through the same connection clears the
-cache automatically; `db.clearStatementCache()` / `pool.clearStatementCaches()`
-release the handles explicitly before external migrations.
+A live prepared statement — cached or pinned — makes its attachment **refuse
+to yield** the relation locks of the tables it references, so DDL on those
+tables from *other* connections blocks for its whole lock wait and fails with
+`object … is in use`. (With the driver's default 10 s lock wait that's a
+clear error; under Firebird's native unbounded wait it reads as a hang.)
+Freeing the statements flips the attachment to **yielding on demand**: a
+*waiting* DDL then proceeds in milliseconds — though a `wait: false` DDL
+never asks the holder to yield and may still see `object … is in use`.
+
+What releases the handles:
+
+- DDL executed through the **same** connection needs nothing — the driver
+  clears that connection's cache automatically after any DDL it runs, and an
+  attachment's own statements never block its own DDL.
+- `db.clearStatementCache()` / `pool.clearStatementCaches()` release them
+  explicitly before external migrations.
+- `createPool({ statementCache: 'clear-on-release' })` frees them at every
+  pool release — see [Connection pooling](./pooling#statement-cache-vs-ddl-statementcache-clear-on-release).
+- Disconnecting releases everything unconditionally (the pool's
+  `idleTimeoutMs` eviction bounds pin lifetime on idle members).
 :::

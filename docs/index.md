@@ -40,7 +40,7 @@ features:
     details: 1158 core + 90 Drizzle tests run in CI against a real Firebird 3/4/5/6 container matrix — byte-exact blob checks, exact round-trip assertions, error-path connection reuse.
   - icon: 🌪️
     title: Production plumbing included
-    details: Connection pool with validation-on-borrow, per-connection statement cache, backpressured streaming, POST_EVENT listeners, Services API (gbak/gstat), isql-faithful script runner.
+    details: Connection pool with validation-on-borrow, per-connection statement cache (DDL-friendly clear-on-release mode), backpressured streaming, POST_EVENT listeners, Services API (gbak/gstat/nbackup), isql-faithful script runner with driver-side client commands (COMMIT/ROLLBACK, SET TRANSACTION, SET AUTODDL, RECONNECT).
   - icon: 💧
     title: Drizzle ORM adapter
     details: "@fast-firebird/drizzle: query builder with FIRST/SKIP pagination and RETURNING, savepoint-nested transactions, a plain-SQL migrator, and RDB$ introspection → schema codegen."

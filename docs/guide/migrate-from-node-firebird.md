@@ -133,11 +133,21 @@ Isolation mapping:
 
 | node-firebird | fast-firebird |
 |---|---|
-| `ISOLATION_READ_COMMITTED` | `{ isolation: 'readCommitted' }` (default) |
+| `ISOLATION_READ_COMMITTED` (node-firebird's default) | `{ isolation: 'readCommitted' }` |
 | `ISOLATION_READ_COMMITTED_READ_ONLY` | `{ isolation: 'readCommitted', readOnly: true }` |
 | `ISOLATION_REPEATABLE_READ` | `{ isolation: 'snapshot' }` |
-| `ISOLATION_SERIALIZABLE` | `{ isolation: 'consistency' }` |
-| *(no equivalent)* | `wait: true \| false \| seconds`, savepoint nesting, `restart()`, RO auto-upgrade |
+| `ISOLATION_SERIALIZABLE` | `{ isolation: 'serializable' }` |
+| *(no equivalent)* | `wait: seconds \| false \| true`, savepoint nesting, `restart()`, RO auto-upgrade |
+
+::: warning Defaults differ
+Without options, fast-firebird starts transactions as **snapshot** (Firebird's
+classic default — node-firebird defaulted to read committed) with a
+**10-second lock wait** (deliberately not Firebird's unbounded wait: blocked
+work fails with a clear "lock time-out" error instead of hanging; opt back in
+with `wait: true`). To carry node-firebird-style behavior over app-wide, set
+it once: `connect({ defaultTransaction: { isolation: 'readCommitted' } })` —
+see [Transactions](./transactions#connection-wide-transaction-defaults).
+:::
 
 ## Pooling
 

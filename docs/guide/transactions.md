@@ -22,9 +22,9 @@ await tx.execute('insert into t (id) values (?) returning id', [1]);
 await tx.commit();
 ```
 
-Options cover isolation (`readCommitted`, `snapshot`, `consistency`),
-read-only mode, and lock-wait behavior (`wait: seconds | false | true`,
-where `true` is Firebird's unbounded wait).
+Options cover isolation (`snapshot`, `serializable`, `readCommitted`,
+`readCommittedNoRecVersion`), read-only mode, and lock-wait behavior
+(`wait: seconds | false | true`, where `true` is Firebird's unbounded wait).
 
 `restart` reuses the same `Transaction` object (its `handle` changes) — handy
 for long-running loops that periodically checkpoint. Lazy blob handles from
