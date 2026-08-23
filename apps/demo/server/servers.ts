@@ -32,6 +32,13 @@ export interface ServerConfig {
   charsetNoneEncoding?: string;
   /** SQL role sent at attach (DPB), e.g. RDB$ADMIN. */
   role?: string;
+  /**
+   * Pool statement-cache release behavior: 'keep' (default — warm statements
+   * survive checkouts) or 'clear-on-release' (DDL-friendly — idle pool
+   * members yield their metadata locks on demand). Applied on (re)connect,
+   * pool-wide.
+   */
+  statementCache?: 'keep' | 'clear-on-release';
 }
 
 export interface ServerState {
@@ -167,7 +174,7 @@ export async function getServer(id: string): Promise<ServerState> {
 
   (async () => {
     await ensureDatabase(config);
-    state.pool = await createPool({ ...connectOpts, min: 1, max: 8 });
+    state.pool = await createPool({ ...connectOpts, min: 1, max: 8, statementCache: config.statementCache ?? 'keep' });
     state.drizzleAtt = await connect(connectOpts);
     state.drizzle = drizzle(state.drizzleAtt);
     state.ext = createFirebirdManager({

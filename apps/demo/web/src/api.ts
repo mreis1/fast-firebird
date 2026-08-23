@@ -20,6 +20,8 @@ export interface ServerCfg {
   charsetNoneEncoding?: string;
   /** SQL role sent at attach, e.g. RDB$ADMIN. */
   role?: string;
+  /** Pool release behavior for cached statements: keep them warm (default) or free them (DDL-friendly). */
+  statementCache?: 'keep' | 'clear-on-release';
 }
 
 /** Lock-wait mode: undefined = engine default, true = wait, false = nowait, number = wait seconds. */
@@ -162,7 +164,7 @@ export const api = {
   addServer: (cfg: Partial<ServerCfg> & { password?: string }) => json<{ server: ServerCfg }>('/api/servers', cfg),
   deleteServer: (id: string) => json<{ removed: string }>(`/api/servers/${id}`, undefined, 'DELETE'),
   connectServer: (id: string) => json<{ id: string; connected: boolean }>(`/api/servers/${id}/connect`, {}),
-  updateServer: (id: string, patch: { wireCompression?: boolean; charset?: string; charsetNoneEncoding?: string; role?: string; label?: string; host?: string; port?: number; database?: string; user?: string; password?: string }) =>
+  updateServer: (id: string, patch: { wireCompression?: boolean; charset?: string; charsetNoneEncoding?: string; role?: string; label?: string; host?: string; port?: number; database?: string; user?: string; password?: string; statementCache?: 'keep' | 'clear-on-release' }) =>
     json<{ server: ServerCfg }>(`/api/servers/${id}/config`, patch),
   disconnectServer: (id: string) => json<{ id: string; connected: boolean }>(`/api/servers/${id}/disconnect`, {}),
   info: (id: string) => json<ServerInfo>(`/api/servers/${id}/info`),

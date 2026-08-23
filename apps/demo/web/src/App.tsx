@@ -51,7 +51,7 @@ export function App() {
   useEffect(() => setEditingOffline(false), [active]);
   /** Bumped when a server's handshake config changes — remounts panels so they reconnect. */
   const [nonce, setNonce] = useState(0);
-  const updateConfig = async (patch: { wireCompression?: boolean; charset?: string; charsetNoneEncoding?: string }) => {
+  const updateConfig = async (patch: { wireCompression?: boolean; charset?: string; charsetNoneEncoding?: string; role?: string; statementCache?: 'keep' | 'clear-on-release' }) => {
     const { server } = await api.updateServer(active, patch);
     setServers((prev) => prev.map((s) => (s.id === server.id ? server : s)));
     setNonce((n) => n + 1); // config applies on reconnect — remount all panels
@@ -162,6 +162,24 @@ const CHARSETS = ['NONE', 'UTF8', 'WIN1252', 'ISO8859_1', 'WIN1250', 'WIN1251'];
 /** One-shot transcoder presets for CHARSET NONE bytes (iconv-lite names). */
 const NONE_PRESETS = ['win1252', 'latin1', 'cp1250', 'cp1251', 'utf8'];
 
+const STMT_CACHE_TITLE =
+  "Pool statement-cache release behavior. keep (default): cached prepared statements survive checkouts — repeat SQL runs in 1 round trip. " +
+  "clear-on-release: handles are freed at every release, so idle pool members yield table metadata to WAITING DDL in milliseconds " +
+  "(every statement re-prepares on its next checkout). Pool-wide, applied on (re)connect.";
+
+/** Picker for the pool's statementCache release mode. */
+function StmtCachePicker({ value, onChange }: { value: 'keep' | 'clear-on-release'; onChange: (v: 'keep' | 'clear-on-release') => void }) {
+  return (
+    <span className="unit" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, whiteSpace: 'nowrap' }} title={STMT_CACHE_TITLE}>
+      stmt cache
+      <select style={{ maxWidth: 150 }} value={value} onChange={(e) => onChange(e.target.value as 'keep' | 'clear-on-release')}>
+        <option value="keep">keep (warm)</option>
+        <option value="clear-on-release">clear-on-release</option>
+      </select>
+    </span>
+  );
+}
+
 /**
  * Charset picker: connection charset + (for NONE) how raw bytes are
  * transcoded — preset encodings or a custom iconv-lite name.
@@ -217,6 +235,7 @@ function AddServer({ onAdd }: { onAdd: (cfg: any) => void }) {
   const [zlib, setZlib] = useState(false);
   const [cs, setCs] = useState({ charset: 'NONE', enc: 'win1252' });
   const [role, setRole] = useState('');
+  const [stmtCache, setStmtCache] = useState<'keep' | 'clear-on-release'>('keep');
   const set = (k: string) => (e: any) => setF({ ...f, [k]: e.target.value });
   return (
     <div className="card wide" style={{ marginBottom: 16 }}>
@@ -234,7 +253,8 @@ function AddServer({ onAdd }: { onAdd: (cfg: any) => void }) {
           <input type="checkbox" style={{ width: 'auto' }} checked={zlib} onChange={(e) => setZlib(e.target.checked)} />
           zlib compression
         </label>
-        <button className="btn" onClick={() => onAdd({ ...f, port: Number(f.port), wireCompression: zlib, charset: cs.charset, charsetNoneEncoding: cs.enc, role: role.trim() || undefined })}>Connect</button>
+        <StmtCachePicker value={stmtCache} onChange={setStmtCache} />
+        <button className="btn" onClick={() => onAdd({ ...f, port: Number(f.port), wireCompression: zlib, charset: cs.charset, charsetNoneEncoding: cs.enc, role: role.trim() || undefined, statementCache: stmtCache })}>Connect</button>
       </div>
       <div className="note">
         Read/write, wide open — points at whatever database you give it. Compression needs the server to allow it
@@ -255,6 +275,7 @@ function EditServer({ cfg, onSave }: { cfg: ServerCfg; onSave: (patch: any) => v
   const [cs, setCs] = useState({ charset: cfg.charset ?? 'NONE', enc: cfg.charsetNoneEncoding ?? 'win1252' });
   const [role, setRole] = useState(cfg.role ?? '');
   const [zlib, setZlib] = useState(!!cfg.wireCompression);
+  const [stmtCache, setStmtCache] = useState<'keep' | 'clear-on-release'>(cfg.statementCache ?? 'keep');
   const [err, setErr] = useState<string | null>(null);
   const set = (k: string) => (e: any) => setF({ ...f, [k]: e.target.value });
   const locked = !!cfg.builtin;
@@ -274,6 +295,7 @@ function EditServer({ cfg, onSave }: { cfg: ServerCfg; onSave: (patch: any) => v
           <input type="checkbox" style={{ width: 'auto' }} checked={zlib} onChange={(e) => setZlib(e.target.checked)} />
           zlib compression
         </label>
+        <StmtCachePicker value={stmtCache} onChange={setStmtCache} />
         <button
           className="btn"
           onClick={async () => {
@@ -285,6 +307,7 @@ function EditServer({ cfg, onSave }: { cfg: ServerCfg; onSave: (patch: any) => v
                 charsetNoneEncoding: cs.enc,
                 role: role.trim(),
                 wireCompression: zlib,
+                statementCache: stmtCache,
                 ...(locked
                   ? {}
                   : {
@@ -316,7 +339,7 @@ function InfoPanel({ id, onDisconnect, onToggleCompression, onUpdateConfig }: {
   id: string;
   onDisconnect: () => void;
   onToggleCompression: (want: boolean) => void;
-  onUpdateConfig: (patch: { charset?: string; charsetNoneEncoding?: string; role?: string }) => void;
+  onUpdateConfig: (patch: { charset?: string; charsetNoneEncoding?: string; role?: string; statementCache?: 'keep' | 'clear-on-release' }) => void;
 }) {
   const [info, setInfo] = useState<ServerInfo | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -401,6 +424,21 @@ function InfoPanel({ id, onDisconnect, onToggleCompression, onUpdateConfig }: {
           </span>
           <b>role</b>
           <span>{info.config.role || '—'}</span>
+          <b>stmt cache</b>
+          <span title={STMT_CACHE_TITLE}>
+            {info.config.statementCache ?? 'keep'}{' '}
+            <a
+              style={{ color: 'var(--accent-2)', cursor: 'pointer', fontSize: 11, fontFamily: 'inherit' }}
+              title={STMT_CACHE_TITLE}
+              onClick={() =>
+                onUpdateConfig({
+                  statementCache: (info.config.statementCache ?? 'keep') === 'keep' ? 'clear-on-release' : 'keep',
+                })
+              }
+            >
+              switch to {(info.config.statementCache ?? 'keep') === 'keep' ? 'clear-on-release' : 'keep'} & reconnect
+            </a>
+          </span>
           <b>database</b>
           <span style={{ fontSize: 11 }}>{info.config.database}</span>
         </div>
