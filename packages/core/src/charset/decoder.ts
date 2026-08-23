@@ -1,5 +1,8 @@
 import iconv from 'iconv-lite';
 import { CHARSETS_BY_ID, CS_NONE, CS_OCTETS, type CharsetInfo, resolveCharset } from './charsets.js';
+import { type CharsetPage, type DecodeErrorMode, lookupPage } from './pages.js';
+
+export type { DecodeErrorMode } from './pages.js';
 
 /** Context passed to transcode adapters when decoding a value read from the server. */
 export interface DecodeContext {
@@ -33,8 +36,6 @@ export interface FirebirdTranscodeAdapter {
   };
 }
 
-export type DecodeErrorMode = 'replace' | 'strict';
-
 export interface TextCodecOptions {
   /** Connection charset (lc_ctype) name, e.g. "UTF8" or "NONE". */
   connectionCharset: string;
@@ -43,6 +44,12 @@ export interface TextCodecOptions {
   transcodeAdapter?: FirebirdTranscodeAdapter;
   /** "REL.FIELD" or "FIELD" → charset name override. */
   charsetOverrides?: Record<string, string>;
+  /**
+   * Transliteration pages (see charset/pages.ts): pluggable codecs consulted
+   * by name before the built-in pages and iconv-lite. Codec source order for
+   * a charset name: user page → Buffer-native → built-in page → iconv-lite.
+   */
+  transliterations?: CharsetPage[];
   onDecodeError?: DecodeErrorMode;
 }
 
@@ -68,6 +75,19 @@ function iconvDecode(buf: Buffer, encoding: string, mode: DecodeErrorMode): stri
     throw new Error(`Invalid byte sequence for encoding ${encoding}`);
   }
   return s;
+}
+
+function pageCodec(page: CharsetPage, opts: TextCodecOptions): TextCodec {
+  const mode = opts.onDecodeError ?? 'replace';
+  return {
+    decode: (buf) => page.decode(buf, mode),
+    encode: (v) => page.encode(v),
+  };
+}
+
+/** Page for an encoding/charset name, honoring user `transliterations` before built-ins. */
+function pageFor(name: string, opts: TextCodecOptions): CharsetPage | null {
+  return lookupPage(name, opts.transliterations);
 }
 
 /**
@@ -108,7 +128,13 @@ export function resolveTextCodec(meta: ColumnTextMeta, opts: TextCodecOptions): 
   if (overrides && meta.fieldName) {
     const qualified = meta.relationName ? `${meta.relationName}.${meta.fieldName}` : undefined;
     const overrideName = (qualified && overrides[qualified]) || overrides[meta.fieldName];
-    if (overrideName) return codecFor(resolveCharset(overrideName), opts);
+    if (overrideName) {
+      // A transliteration page may claim the override name directly (it need
+      // not be a Firebird charset — e.g. a custom community page).
+      const page = pageFor(overrideName, opts);
+      if (page) return pageCodec(page, opts);
+      return codecFor(resolveCharset(overrideName), opts);
+    }
   }
 
   // 3. OCTETS → raw buffers, always.
@@ -123,6 +149,8 @@ export function resolveTextCodec(meta: ColumnTextMeta, opts: TextCodecOptions): 
     // Effective charset is NONE (or unknown): honor charsetNoneEncoding.
     if (opts.charsetNoneEncoding) {
       const enc = opts.charsetNoneEncoding;
+      const page = pageFor(enc, opts);
+      if (page) return pageCodec(page, opts);
       const mode = opts.onDecodeError ?? 'replace';
       return {
         decode: (buf) => iconvDecode(buf, enc, mode),
@@ -141,10 +169,19 @@ function codecFor(cs: CharsetInfo, opts: TextCodecOptions): TextCodec {
   if (cs.binary) {
     return { decode: (buf) => Buffer.from(buf), encode: () => { throw new Error('Cannot encode string into OCTETS; pass a Buffer'); } };
   }
+  // User-supplied transliteration pages beat everything (explicit per-connection
+  // config), including the Buffer-native fast path.
+  if (opts.transliterations) {
+    const userPage = lookupPage(cs.name, opts.transliterations);
+    if (userPage && opts.transliterations.includes(userPage)) return pageCodec(userPage, opts);
+  }
   if (cs.node) {
     const enc = cs.node;
     return { decode: (buf) => buf.toString(enc), encode: (v) => Buffer.from(v, enc) };
   }
+  // Built-in pages cover what Buffer can't, without iconv (currently WIN1252).
+  const builtin = lookupPage(cs.name);
+  if (builtin) return pageCodec(builtin, opts);
   const enc = cs.iconv;
   if (!enc || !iconv.encodingExists(enc)) {
     throw new Error(`No decoder available for Firebird charset ${cs.name}`);

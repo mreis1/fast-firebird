@@ -727,6 +727,46 @@ const db = await connect({
 const rows = await db.query("select memo from history where memo like ?", ['%€%']);
 ```
 
+`win1252` (any spelling: `cp1252`, `windows-1252`) is served by a built-in
+zero-dependency codec that is byte-for-byte faithful to Windows/Delphi —
+including the five bytes Windows-1252 leaves undefined (`0x81 0x8D 0x8F 0x90
+0x9D`), which pass through as C1 controls instead of an irreversible `U+FFFD`,
+so any byte sequence round-trips unchanged. Declared `WIN1252` columns use the
+same codec.
+
+### Transliteration pages (pluggable codepages)
+
+Any single-byte codepage — including ones the driver doesn't ship — can be
+supplied as a *transliteration page*: pure data, one character per byte value.
+The driver derives both directions, the fast paths, and strict-mode validation
+from the table (`U+FFFD` marks bytes the codepage leaves undefined):
+
+```ts
+import { defineSingleBytePage, win1252 } from '@fast-firebird/core/charsets';
+
+// Community/own page: the 256-character decode table IS the whole codec.
+const myPage = defineSingleBytePage(['MYPAGE', 'X-MYPAGE'], table256);
+
+// Mislabeled legacy columns: DB declared ISO8859_1, bytes really win1252
+// (Delphi on Windows renders through CP1252 regardless of the DB label).
+// A page claiming the ISO8859_1 name re-labels those columns wholesale:
+let table = '';
+for (let b = 0; b < 256; b++) table += win1252.decode(Buffer.from([b]));
+const isoAsWin = defineSingleBytePage('ISO8859_1', table);
+
+const db = await connect({
+  database: '/data/legacy.fdb',
+  charset: 'NONE',
+  transliterations: [isoAsWin, myPage],
+});
+```
+
+User pages win over the driver's own codec for the same name (they're explicit
+per-connection config); names nothing claims fall back to the built-in pages
+and then iconv-lite. Pages also apply wherever an encoding is named:
+`charsetNoneEncoding: 'MYPAGE'` and `charsetOverrides: { 'T.MEMO': 'MYPAGE' }`
+both resolve through them.
+
 ## Firebird 6 (protocol 20, schemas)
 
 Against an FB6 server the driver negotiates protocol 20 automatically (inline

@@ -24,6 +24,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
+    },
+    "./charsets": {
+      "types": "./dist/charsets.d.ts",
+      "import": "./dist/charsets.js",
+      "require": "./dist/charsets.cjs"
     }
   },
   "files": ["dist", "NOTICE"],
@@ -31,7 +36,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsup src/index.ts --format esm,cjs --dts --sourcemap --clean",
+    "build": "tsup src/index.ts src/charsets.ts --format esm,cjs --dts --sourcemap --clean",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run test/unit",

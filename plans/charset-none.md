@@ -51,3 +51,44 @@ Encoding parameters follows the mirror path (toDb).
 
 ## Status
 Design settled (above); implementation in M2 codec work.
+
+## Transliteration pages (MFF-5, 2026-08-23)
+
+Pluggable charset codecs so codepages become community-authorable data instead
+of an iconv-lite monopoly. Design + measurements in Jira MFF-1/MFF-4/MFF-5.
+
+Codec source order inside `codecFor` (resolution order above is unchanged):
+
+```
+binary (OCTETS) → user transliteration page → node-native (Buffer) →
+built-in page → iconv-lite → throw (named error)
+```
+
+- `CharsetPage`: names[], maxBytesPerChar, decode(buf, mode), encode(v) —
+  encode is mandatory (a decode-only page would fail at first INSERT) —
+  plus optional createStreamDecoder() for chunked blob decode (MFF-3).
+- `defineSingleBytePage(names, table256)`: whole page from a 256-char string.
+  U+FFFD marks undefined slots. The helper COMPUTES the identity map
+  (never trusts declarations — the DOS864 0x25=U+066A trap), derives the
+  scan-then-native-latin1 fast path (MFF-2), lazy reverse map, per-byte
+  strict mode. TextDecoder is never a table source (Node aliases
+  iso-8859-9→windows-1254 silently; win1252→latin1 through Node 20).
+- Built-in WIN1252 page: latin1 + 27 C1 patches; the 5 win1252-undefined
+  bytes (81 8D 8F 90 9D) PASS THROUGH as C1 controls — Windows/Delphi
+  best-fit, full 256-byte bijection (iconv gives lossy U+FFFD there).
+  Measured 71–106 ns/cell vs iconv 285–332 (see MFF-4 comment).
+- `charsetNoneEncoding` and `charsetOverrides` names resolve through pages
+  first, then iconv — `charsetNoneEncoding: 'win1252'` now rides the
+  built-in page automatically.
+- Phase 2 (next major): iconv-lite moves to a compat addon package; core
+  built-ins cover UTF8/ASCII/latin1/WIN1252 with zero deps.
+
+## Status
+Resolution pipeline + iconv codecs shipped. Transliteration pages phase 1
+IMPLEMENTED (MFF-5, 2026-08-23): charset/pages.ts (CharsetPage,
+defineSingleBytePage, built-in win1252), `transliterations` connect option,
+page lookup wired into decoder.ts (user page → native → built-in → iconv;
+charsetNoneEncoding + charsetOverrides names resolve through pages),
+`@fast-firebird/core/charsets` subpath export, README section. 36 new tests
+(20 unit + 4 integration × FB3/4/5/6); workspace suite 1491 green.
+Phase 2 (iconv → compat addon) waits for the next major.

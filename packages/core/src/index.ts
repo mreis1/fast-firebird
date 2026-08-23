@@ -57,3 +57,10 @@ export {
   FirebirdBlobError,
 } from './api/errors.js';
 export type { FirebirdTranscodeAdapter, DecodeContext, EncodeContext } from './charset/decoder.js';
+export {
+  defineSingleBytePage,
+  win1252,
+  type CharsetPage,
+  type CharsetStreamDecoder,
+  type DecodeErrorMode,
+} from './charset/pages.js';

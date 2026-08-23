@@ -1,4 +1,5 @@
 import type { FirebirdTranscodeAdapter } from '../charset/decoder.js';
+import type { CharsetPage } from '../charset/pages.js';
 import type { TransactionOptions } from '../protocol/transaction.js';
 import { WireCryptLevel } from '../protocol/constants.js';
 
@@ -187,6 +188,21 @@ export interface FirebirdConnectionOptions {
   charsetOverrides?: Record<string, string>;
 
   /**
+   * Transliteration pages: pluggable charset codecs matched by name against
+   * declared column charsets, `charsetNoneEncoding`, and `charsetOverrides`
+   * values. A user page here overrides the driver's built-in codec for the
+   * same name (including Buffer-native paths); names nothing claims fall back
+   * to the built-in pages and then iconv-lite. Build single-byte pages from a
+   * 256-character table with `defineSingleBytePage` (exported from
+   * `@fast-firebird/core/charsets`).
+   * ```ts
+   * import { defineSingleBytePage } from '@fast-firebird/core/charsets';
+   * connect({ ..., transliterations: [defineSingleBytePage('MYPAGE', table256)] })
+   * ```
+   */
+  transliterations?: CharsetPage[];
+
+  /**
    * Prepared statements kept per connection, keyed by SQL text (LRU).
    * A cache hit makes repeat queries a single round trip. 0 disables.
    * Default 64.
@@ -237,6 +253,7 @@ export interface ResolvedOptions {
   charsetNoneEncoding: string | undefined;
   transcodeAdapter: FirebirdTranscodeAdapter | undefined;
   charsetOverrides: Record<string, string> | undefined;
+  transliterations: CharsetPage[] | undefined;
   statementCacheSize: number;
   srpSeed: Buffer | undefined;
 }
@@ -282,6 +299,7 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     charsetNoneEncoding: raw.charsetNoneEncoding,
     transcodeAdapter: raw.transcodeAdapter,
     charsetOverrides: raw.charsetOverrides,
+    transliterations: raw.transliterations,
     statementCacheSize: clamp(raw.statementCacheSize ?? 64, 0, 10_000),
     srpSeed: raw.srpSeed,
   };

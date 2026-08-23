@@ -136,6 +136,7 @@ function textCodecOptions(opts: ResolvedOptions): TextCodecOptions {
     charsetNoneEncoding: opts.charsetNoneEncoding,
     transcodeAdapter: opts.transcodeAdapter,
     charsetOverrides: opts.charsetOverrides,
+    transliterations: opts.transliterations,
   };
 }
 
