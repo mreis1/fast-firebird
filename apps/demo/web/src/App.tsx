@@ -5,6 +5,7 @@ import {
   BENCH_TYPES,
   type BenchColumnType,
   type BenchLane,
+  type CharsetBenchResult,
   type CustomBenchResult,
   type Engine,
   type Feature,
@@ -146,6 +147,7 @@ export function App() {
           <StreamPanel key={`st-${active}`} id={active} />
           <BlobPanel key={`bl-${active}`} id={active} />
           <BenchPanel key={`bn-${active}`} id={active} />
+          <CharsetBenchPanel key={`csb-${active}`} id={active} />
           <CustomBenchPanel key={`cb-${active}`} id={active} />
         </div>
       )}
@@ -984,6 +986,80 @@ function BenchPanel({ id }: { id: string }) {
         All lanes bind parameters: core/compat run <code>insert … values (?, ?)</code>; the drizzle lane goes through the
         query builder (<code>db.insert().values()</code>), which binds via core underneath.
       </div>
+    </div>
+  );
+}
+
+/**
+ * Charset codec benchmark: the built-in win1252 page (native-first v4) vs the
+ * pre-page iconv path, on live server data — same table, same select, codec
+ * is the only difference. In-process rows time pure decode/encode over the
+ * fetched bytes; latin1 is the native floor, not a correct win1252 codec.
+ */
+function CharsetBenchPanel({ id }: { id: string }) {
+  const [r, setR] = useState<CharsetBenchResult | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const speedup = (rows: { codec: string; nsPerCell: number }[], v: number) => {
+    const iconv = rows.find((x) => x.codec.startsWith('iconv'))!.nsPerCell;
+    return v <= 0 ? '—' : `${(iconv / v).toFixed(1)}×`;
+  };
+  const liveMax = r ? Math.max(...r.liveQuery.map((l) => l.ms), 1) : 1;
+  return (
+    <div className="card wide">
+      <h2>Charset codec benchmark — built-in win1252 page vs iconv, live data</h2>
+      <div className="row">
+        <button className="btn" disabled={busy} onClick={async () => {
+          setBusy(true); setErr(null);
+          try { setR(await api.charsetBench(id)); } catch (e: any) { setErr(String(e.message || e)); }
+          setBusy(false);
+        }}>
+          {busy ? 'benchmarking…' : 'Run charset bench'}
+        </button>
+        {r && <span className="unit">{r.rows.toLocaleString()} rows · {(r.bytes / 1024).toFixed(0)} KB of WIN1252 text · {r.specialsPct}% of cells contain €/“”/— · {r.passes} decode passes per codec</span>}
+      </div>
+      {err && <div className="err-text">{err}</div>}
+      {r && (
+        <>
+          <div className="unit" style={{ marginTop: 12 }}>end-to-end: identical <code>select</code>, codec is the only difference (median of 5)</div>
+          <div className="lanes" style={{ marginTop: 6 }}>
+            {r.liveQuery.map((l) => (
+              <div className="lane" key={l.codec}>
+                <div className="name">{l.codec}</div>
+                <div className="metric">{l.ms}<span className="unit"> ms · {l.rows.toLocaleString()} rows</span></div>
+                <div className="bar" style={{ marginTop: 4 }}><i style={{ width: `${(l.ms / liveMax) * 100}%`, background: 'var(--accent)' }} /></div>
+              </div>
+            ))}
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginTop: 12 }}>
+            {(['decode', 'encode'] as const).map((dir) => (
+              <div key={dir}>
+                <div className="unit" style={{ marginBottom: 4 }}>in-process {dir}, per 40–120 B cell</div>
+                <table className="res">
+                  <thead><tr><th>codec</th><th>ns/cell</th><th>MB/s</th><th>vs iconv</th></tr></thead>
+                  <tbody>
+                    {r[dir].map((c) => (
+                      <tr key={c.codec}>
+                        <td>{c.codec}</td>
+                        <td>{c.nsPerCell.toLocaleString()}</td>
+                        <td>{c.mbPerSec.toLocaleString()}</td>
+                        <td>{speedup(r[dir], c.nsPerCell)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ))}
+          </div>
+          <div className="note">
+            Seeds ~20k rows into a <code>varchar(120) character set WIN1252</code> column (≈80% clean ASCII/accented — the
+            native fast path — ≈20% carrying win1252-only characters), then times each codec over the same cells. The
+            iconv lane forces the pre-page code path by shadowing the WIN1252 name with an iconv-wrapped page via
+            <code> transliterations</code>. latin1 is the speed-of-light reference — it is NOT win1252-correct (€ → C1 control).
+          </div>
+        </>
+      )}
+      {!r && !err && <div className="note">Runs entirely against this server: seeds a WIN1252 table, fetches the raw bytes once, then races the shipped built-in page against iconv-lite — in-process and end-to-end.</div>}
     </div>
   );
 }

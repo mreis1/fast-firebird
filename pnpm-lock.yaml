@@ -35,6 +35,9 @@ importers:
       fastify:
         specifier: ^5.2.0
         version: 5.10.0
+      iconv-lite:
+        specifier: ^0.6.3
+        version: 0.6.3
       node-firebird-2-ext:
         specifier: file:../../references/node-firebird2-ext
         version: file:references/node-firebird2-ext

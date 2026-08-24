@@ -126,6 +126,22 @@ export interface CustomBenchResult {
   error?: string;
 }
 
+export interface CodecStat {
+  codec: string;
+  nsPerCell: number;
+  mbPerSec: number;
+}
+
+export interface CharsetBenchResult {
+  rows: number;
+  bytes: number;
+  specialsPct: number;
+  passes: number;
+  decode: CodecStat[];
+  encode: CodecStat[];
+  liveQuery: { codec: string; ms: number; rows: number }[];
+}
+
 export interface ScriptStatement {
   index: number;
   total: number;
@@ -173,6 +189,7 @@ export const api = {
   query: (id: string, engine: Engine, sql: string, params: unknown[], txOptions?: QueryTxOptions) =>
     json<QueryResult>(`/api/servers/${id}/query`, { engine, sql, params, txOptions }),
   benchmark: (id: string, n: number) => json<{ n: number; lanes: BenchLane[] }>(`/api/servers/${id}/benchmark`, { n }),
+  charsetBench: (id: string) => json<CharsetBenchResult>(`/api/servers/${id}/charset-bench`, {}),
   emit: (id: string, name: string) => json<{ emitted: string }>(`/api/servers/${id}/emit`, { name }),
   blob: (id: string) => json<{ note: string; binary: unknown }>(`/api/servers/${id}/blob`, {}),
   features: (id: string) => json<{ version: number; features: Feature[] }>(`/api/servers/${id}/features`),

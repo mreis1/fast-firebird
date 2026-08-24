@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { addServer, closeAll, connectOptsFor, disconnectServer, getServer, isBuiltinServer, isConnected, listServerConfigs, removeServer, updateServerConfig, type ServerConfig } from './servers.ts';
 import { benchmark, runQuery, serializeCell, type Engine, type QueryTxOptions } from './engines.ts';
+import { charsetBenchmark } from './charset-bench.ts';
 import { featuresFor, tryFeature } from './features.ts';
 import { runCustomBench, type CustomBenchRequest } from './custom-bench.ts';
 
@@ -228,6 +229,12 @@ app.post('/api/servers/:id/benchmark', async (req) => {
   const { n } = req.body as { n?: number };
   const state = await getServer(id);
   return { n: n ?? 200, lanes: await benchmark(state, Math.min(2000, Math.max(1, n ?? 200))) };
+});
+
+app.post('/api/servers/:id/charset-bench', async (req) => {
+  const { id } = req.params as { id: string };
+  const state = await getServer(id);
+  return charsetBenchmark(state);
 });
 
 app.get('/api/servers/:id/features', async (req) => {
