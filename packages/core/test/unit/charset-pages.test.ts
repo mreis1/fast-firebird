@@ -241,3 +241,26 @@ describe('aliasPage', () => {
     expect([...codec.encode('€')]).toEqual([0x80]);
   });
 });
+
+describe('native-first codec internals (v4)', () => {
+  it('astral input encodes as two ? (surrogate units are unmappable)', () => {
+    expect([...win1252.encode('a𝄞b')]).toEqual([0x61, 0x3f, 0x3f, 0x62]);
+  });
+
+  it('shared regex state survives repeated and interleaved calls', () => {
+    // The global encode regex is reused across calls; lastIndex must reset.
+    for (let i = 0; i < 5; i++) {
+      expect([...win1252.encode('€x€')]).toEqual([0x80, 0x78, 0x80]);
+      expect([...win1252.encode('plain')]).toEqual([0x70, 0x6c, 0x61, 0x69, 0x6e]);
+      expect(win1252.decode(Buffer.from([0x80, 0x41]))).toBe('€A');
+    }
+  });
+
+  it('strict mode still throws after the native clean-scan pass', () => {
+    let t = '';
+    for (let b = 0; b < 256; b++) t += b === 0x9d ? '�' : String.fromCharCode(b);
+    const holey = defineSingleBytePage('HOLEY2', t);
+    expect(() => holey.decode(Buffer.from([0x41, 0x9d]), 'strict')).toThrow(/0x9d.*offset 1/);
+    expect(holey.decode(Buffer.from('clean', 'latin1'), 'strict')).toBe('clean');
+  });
+});

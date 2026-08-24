@@ -100,12 +100,26 @@ export function defineSingleBytePage(names: string | string[], table: string): C
 
   const name = nameList[0]!;
 
+  // Native-first strategy (benchmarked 2026-08-24, see Jira MFF-5): both
+  // directions run entirely in native code for clean values, with V8's regex
+  // engine doing the scanning — JS touches only the exception characters.
+  // Both character classes are DERIVED from the table, never declared.
+  const u = (c: number) => `\\u${c.toString(16).padStart(4, '0')}`;
+  // Decode: chars of the latin1-decoded string whose byte needs the table.
+  let decodeClass = '';
+  for (let b = 0; b < 256; b++) if (needsMap[b]) decodeClass += u(b);
+  const decodeDirty = decodeClass === '' ? null : new RegExp(`[${decodeClass}]`);
+  // Encode: chars that native latin1 cannot encode by identity — everything
+  // above 0xFF, plus any low char the table remapped away (DOS864-style).
+  let encodeClass = '';
+  for (let c = 0; c < 256; c++) if (!identityChar[c]) encodeClass += u(c);
+  const encodeDirty = new RegExp(`[${encodeClass}\\u0100-\\uffff]`, 'g');
+
   function decode(buf: Buffer, onError: DecodeErrorMode = 'replace'): string {
-    const n = buf.length;
-    let i = 0;
-    for (; i < n; i++) if (needsMap[buf[i]!]) break;
-    if (i === n) return buf.toString('latin1');
+    const s = buf.toString('latin1'); // native; ~7 GB/s
+    if (decodeDirty === null || !decodeDirty.test(s)) return s; // native scan — clean values are done
     const strict = onError === 'strict';
+    const n = buf.length;
     const codes = new Array<number>(n);
     for (let j = 0; j < n; j++) {
       const c = toCode[buf[j]!]!;
@@ -123,19 +137,17 @@ export function defineSingleBytePage(names: string | string[], table: string): C
   }
 
   function encode(value: string): Buffer {
-    const n = value.length;
-    let i = 0;
-    for (; i < n; i++) {
-      const c = value.charCodeAt(i);
-      if (c > 0xff || !identityChar[c]) break;
-    }
-    if (i === n) return Buffer.from(value, 'latin1');
+    encodeDirty.lastIndex = 0;
+    let m = encodeDirty.exec(value); // native scan
+    // Native latin1 encode is identity-correct for every char the regex did
+    // NOT match; matched positions are patched in place below (Buffers are
+    // mutable — no O(n) rebuild). A surrogate pair patches as two 0x3f.
+    const out = Buffer.from(value, 'latin1');
+    if (m === null) return out;
     const rev = reverseMap();
-    const out = Buffer.allocUnsafe(n);
-    for (let j = 0; j < n; j++) {
-      const c = value.charCodeAt(j);
-      out[j] = c <= 0xff && identityChar[c] ? c : (rev.get(c) ?? 0x3f);
-    }
+    do {
+      out[m.index] = rev.get(value.charCodeAt(m.index)) ?? 0x3f;
+    } while ((m = encodeDirty.exec(value)) !== null);
     return out;
   }
 
