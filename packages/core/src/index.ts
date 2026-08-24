@@ -64,3 +64,4 @@ export {
   type CharsetStreamDecoder,
   type DecodeErrorMode,
 } from './charset/pages.js';
+export { aliasPage } from './charset/alias.js';

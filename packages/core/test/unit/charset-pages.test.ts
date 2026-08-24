@@ -204,3 +204,40 @@ describe('resolveTextCodec integration', () => {
     expect(() => codec.decode(Buffer.from([0x9d]))).toThrow(/HOLEY/);
   });
 });
+
+describe('aliasPage', () => {
+  it('single-byte target rides the built-in page (byte-faithful win1252)', async () => {
+    const { aliasPage } = await import('../../src/charset/alias.js');
+    const page = aliasPage('ISO8859_1', 'win1252');
+    expect(page.names).toEqual(['ISO8859_1']);
+    expect(page.decode(Buffer.from([0x80, 0x93]))).toBe('€“');
+    expect([...page.encode('€“')]).toEqual([0x80, 0x93]);
+    // bijective like the built-in: undefined win1252 bytes pass through
+    expect([...page.encode(page.decode(Buffer.from([0x81])))]).toEqual([0x81]);
+  });
+
+  it('multi-byte target falls back to iconv (mislabeled SJIS)', async () => {
+    const { aliasPage } = await import('../../src/charset/alias.js');
+    const page = aliasPage('ISO8859_1', 'shiftjis');
+    const sjis = iconv.encode('こんにちは', 'shiftjis');
+    expect(page.decode(sjis)).toBe('こんにちは');
+    expect(Buffer.compare(page.encode('こんにちは'), sjis)).toBe(0);
+    expect(() => page.decode(Buffer.from([0x81, 0xff]), 'strict')).toThrow(/shiftjis/);
+  });
+
+  it('unknown target and self-alias throw named errors', async () => {
+    const { aliasPage } = await import('../../src/charset/alias.js');
+    expect(() => aliasPage('ISO8859_1', 'KLINGON')).toThrow(/ISO8859_1.*KLINGON/);
+    expect(() => aliasPage('win-1252', 'WIN1252')).toThrow(/alias itself/);
+  });
+
+  it('works end to end through resolveTextCodec for a declared column', async () => {
+    const { aliasPage } = await import('../../src/charset/alias.js');
+    const codec = resolveTextCodec(
+      { charsetId: 21 },
+      { connectionCharset: 'NONE', transliterations: [aliasPage('ISO8859_1', 'win1252')] },
+    );
+    expect(codec.decode(Buffer.from([0x80]))).toBe('€');
+    expect([...codec.encode('€')]).toEqual([0x80]);
+  });
+});

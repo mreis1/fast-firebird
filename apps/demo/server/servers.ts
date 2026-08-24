@@ -1,4 +1,4 @@
-import { connect, createDatabase, createPool, defineSingleBytePage, win1252, type Attachment, type CharsetPage, type Pool } from '@fast-firebird/core';
+import { aliasPage, connect, createDatabase, createPool, type Attachment, type CharsetPage, type Pool } from '@fast-firebird/core';
 import { drizzle, type FirebirdDatabase } from '@fast-firebird/drizzle';
 import nfb2 from 'node-firebird-2-ext';
 
@@ -94,15 +94,7 @@ export function addServer(cfg: Omit<ServerConfig, 'id'> & { id?: string }): Serv
  * ISO8859_1-declared columns re-labeled as win1252 (built once, shared —
  * the driver caches page lookups per transliterations array instance).
  */
-let isoAsWin1252: CharsetPage | undefined;
-function relabelPages(): CharsetPage[] {
-  if (!isoAsWin1252) {
-    let table = '';
-    for (let b = 0; b < 256; b++) table += win1252.decode(Buffer.from([b]));
-    isoAsWin1252 = defineSingleBytePage('ISO8859_1', table);
-  }
-  return [isoAsWin1252];
-}
+const relabelPages: CharsetPage[] = [aliasPage('ISO8859_1', 'win1252')];
 
 /** The one place demo connection options are built — every lane uses this. */
 export function connectOptsFor(config: ServerConfig) {
@@ -118,7 +110,7 @@ export function connectOptsFor(config: ServerConfig) {
     // The transcoder only applies to CHARSET NONE columns/connections.
     charsetNoneEncoding: charset === 'NONE' ? (config.charsetNoneEncoding || 'win1252') : undefined,
     // Mislabeled-legacy toggle: ISO8859_1-declared columns decoded as win1252.
-    transliterations: config.relabelIso88591 ? relabelPages() : undefined,
+    transliterations: config.relabelIso88591 ? relabelPages : undefined,
     wireCompression: config.wireCompression ?? false,
   };
 }

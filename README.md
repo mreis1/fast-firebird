@@ -742,22 +742,20 @@ The driver derives both directions, the fast paths, and strict-mode validation
 from the table (`U+FFFD` marks bytes the codepage leaves undefined):
 
 ```ts
-import { defineSingleBytePage, win1252 } from '@fast-firebird/core/charsets';
+import { aliasPage, defineSingleBytePage } from '@fast-firebird/core/charsets';
 
 // Community/own page: the 256-character decode table IS the whole codec.
 const myPage = defineSingleBytePage(['MYPAGE', 'X-MYPAGE'], table256);
 
 // Mislabeled legacy columns: DB declared ISO8859_1, bytes really win1252
 // (Delphi on Windows renders through CP1252 regardless of the DB label).
-// A page claiming the ISO8859_1 name re-labels those columns wholesale:
-let table = '';
-for (let b = 0; b < 256; b++) table += win1252.decode(Buffer.from([b]));
-const isoAsWin = defineSingleBytePage('ISO8859_1', table);
-
+// aliasPage makes one charset name decode/encode as another — the target
+// resolves through the built-in pages first, then iconv-lite, so multi-byte
+// targets work too: aliasPage('ISO8859_1', 'shiftjis').
 const db = await connect({
   database: '/data/legacy.fdb',
   charset: 'NONE',
-  transliterations: [isoAsWin, myPage],
+  transliterations: [aliasPage('ISO8859_1', 'win1252'), myPage],
 });
 ```
 

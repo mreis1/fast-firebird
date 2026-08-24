@@ -72,25 +72,27 @@ the `€` stored as byte `0x80` was never valid ISO-8859-1 text at all.
 control characters (and encoding them as `?` on the way in).
 :::
 
-The fix is a transliteration page that claims the `ISO8859_1` name but carries
-the win1252 table:
+The fix is one line — an alias page that makes the `ISO8859_1` name
+decode/encode as win1252:
 
 ```ts
-import { defineSingleBytePage, win1252 } from '@fast-firebird/core/charsets';
-
-let table = '';
-for (let b = 0; b < 256; b++) table += win1252.decode(Buffer.from([b]));
+import { aliasPage } from '@fast-firebird/core/charsets';
 
 const db = await connect({
   database: '/data/legacy.fdb',
   charset: 'NONE',                       // raw bytes, no server transliteration
-  transliterations: [defineSingleBytePage('ISO8859_1', table)],
+  transliterations: [aliasPage('ISO8859_1', 'win1252')],
 });
 ```
 
 Every `ISO8859_1`-declared column now decodes and encodes as win1252 —
 Delphi-identical, parameters included — while `UTF8`/`WIN1252`/`NONE` columns
-keep their own behavior.
+keep their own behavior. The alias target resolves through the built-in pages
+first (`'win1252'` rides the byte-faithful built-in codec), then falls back to
+iconv-lite, so *multi-byte* mislabels work the same way:
+`aliasPage('ISO8859_1', 'shiftjis')` for columns really holding Shift-JIS. An
+unknown target throws immediately, naming both charsets — never a silent
+fallback.
 
 ## Transliteration pages (pluggable codepages)
 
