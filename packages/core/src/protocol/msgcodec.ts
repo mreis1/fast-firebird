@@ -3,7 +3,7 @@ import type { SqlVarDesc } from './info.js';
 import type { WireConnection } from './wire.js';
 import type { XdrWriter } from './xdr.js';
 import type { TextCodec } from '../charset/decoder.js';
-import { decodeDate, decodeTimeMs, decodeTimestamp, encodeTimestamp, encodeTimestampUtc, encodeDateOnly, timeMsToFractions } from '../types/datetime.js';
+import { decodeLocalDate, decodeTimeMs, decodeTimestamp, encodeTimestamp, encodeTimestampUtc, encodeDateOnly, timeMsToFractions } from '../types/datetime.js';
 import { ZonedDate, tzIdToZone, zoneToTzId } from '../types/zoned-date.js';
 import { decodeDecFloat } from '../types/decfloat.js';
 import { FirebirdError } from '../api/errors.js';
@@ -97,9 +97,7 @@ export function makeColumnReader(
       return async (w) => (await w.readInt32()) !== 0;
     case SqlType.TYPE_DATE:
       return async (w) => {
-        const days = await w.readInt32();
-        const d = decodeDate(days);
-        return new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+        return decodeLocalDate(await w.readInt32());
       };
     case SqlType.TYPE_TIME:
       return async (w) => {

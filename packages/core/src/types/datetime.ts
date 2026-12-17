@@ -15,13 +15,12 @@ const MS_PER_DAY = 86_400_000;
 /** Time fractions per millisecond (Firebird stores 1/10000 s). */
 const FRAC_PER_MS = 10;
 
-export function decodeDate(days: number): Date {
-  return new Date((days - EPOCH_DIFF_DAYS) * MS_PER_DAY);
-}
-
 /** Encodes the DATE portion (UTC calendar date of `d`... local-vs-UTC is decided by the codec layer). */
 export function dateToDays(year: number, month: number, day: number): number {
-  return Math.floor(Date.UTC(year, month - 1, day) / MS_PER_DAY) + EPOCH_DIFF_DAYS;
+  let utc = Date.UTC(year, month - 1, day);
+  // Date.UTC reads years 0-99 as 19xx.
+  if (year >= 0 && year < 100) utc = new Date(utc).setUTCFullYear(year, month - 1, day);
+  return Math.floor(utc / MS_PER_DAY) + EPOCH_DIFF_DAYS;
 }
 
 export function decodeTimeMs(fractions: number): number {
@@ -33,14 +32,34 @@ export function timeMsToFractions(ms: number): number {
 }
 
 /**
+ * Build a local Date from wall-clock components. Never "local midnight plus
+ * elapsed ms": on a DST-change day that lands an hour off for every time after
+ * the change. (A wall time skipped by DST does not exist locally; JS moves it
+ * forward. A repeated one resolves to its first occurrence.)
+ */
+function localDate(days: number, ms: number): Date {
+  const utc = new Date((days - EPOCH_DIFF_DAYS) * MS_PER_DAY);
+  const year = utc.getUTCFullYear();
+  const date = new Date(year, utc.getUTCMonth(), utc.getUTCDate(), 0, 0, 0, ms);
+  if (year >= 0 && year < 100) {
+    // The constructor reads years 0-99 as 19xx.
+    date.setFullYear(year, utc.getUTCMonth(), utc.getUTCDate());
+  }
+  return date;
+}
+
+/** Decode a wire DATE into local midnight of that calendar day. */
+export function decodeLocalDate(days: number): Date {
+  return localDate(days, 0);
+}
+
+/**
  * Decode a wire TIMESTAMP into a JS Date interpreted as *local* time
  * (Firebird TIMESTAMP without time zone is wall-clock time; matching the
  * behavior users expect from node-firebird).
  */
 export function decodeTimestamp(days: number, fractions: number): Date {
-  const utcMidnight = new Date((days - EPOCH_DIFF_DAYS) * MS_PER_DAY);
-  const localMidnight = new Date(utcMidnight.getUTCFullYear(), utcMidnight.getUTCMonth(), utcMidnight.getUTCDate());
-  return new Date(localMidnight.valueOf() + fractions / FRAC_PER_MS);
+  return localDate(days, fractions / FRAC_PER_MS);
 }
 
 /**
