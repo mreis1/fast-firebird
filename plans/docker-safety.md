@@ -22,6 +22,14 @@ that MUST NOT be touched. Snapshot taken 2026-07-08: 45 containers, 48 images,
 - `docker logs fast-firebird-test-fb5`, `docker exec fast-firebird-test-fb5 ...`
 - Read-only listing commands (`docker ps`, `docker images`, `docker volume ls`)
 
+- Opt-in FB5 branch-tip server (`fast-firebird-test-fb5snap`, port 30508,
+  volume `fast-firebird-test-fb5snap-data`):
+  `docker compose -p fast-firebird-test -f docker/docker-compose.yml --profile snapshot up -d --wait fb5snap`
+- Throwaway newer FB6 snapshot, pulled BY DIGEST so the cached `6-snapshot`
+  tag is not moved, with its data on tmpfs (no volume):
+  `docker run -d --rm --name fast-firebird-test-fb6snap --tmpfs /var/lib/firebird/data:uid=0,mode=1777 -p 127.0.0.1:30509:3050 … firebirdsql/firebird@sha256:<digest>`;
+  stop with `docker stop fast-firebird-test-fb6snap`
+
 ## Forbidden — never run
 
 - `docker system prune`, `docker container prune`, `docker volume prune`,

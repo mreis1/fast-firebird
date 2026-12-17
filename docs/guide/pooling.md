@@ -20,6 +20,14 @@ checkouts hit the same hot statement set. The pool enforces `max` concurrency,
 validates connections with `op_ping` on borrow, evicts idle connections down
 to `min`, and times out `acquire` when saturated.
 
+If a borrowed connection dies, the pool discards it and opens a replacement
+for whoever is waiting. If that fails, the waiter gets the connection error
+rather than an acquire timeout.
+
+`pool.close()` waits for the operation each borrowed connection has on the
+wire, then disconnects it. Anything a borrower issues afterwards is rejected,
+so drain your own work first if it must complete.
+
 ## Statement cache vs. DDL: `statementCache: 'clear-on-release'`
 
 A live prepared statement — cached or pinned — makes its attachment **refuse

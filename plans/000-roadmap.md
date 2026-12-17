@@ -486,3 +486,25 @@ re-measured numbers — blob 11–149×). Remaining active M6 work: publish
 NOTICE for IDPL-derived generated files, package.json metadata, npm scope +
 provenance publish). README fully caught up 2026-07-15 (all shipped features
 + ecosystem positioning). See `diary/2026-07-15.md` and `diary/2026-07-16.md`.
+
+## Status 2026-12-17 — correctness pass after the node-firebird review
+Reviewed node-firebird 2.14.0 → 2.28.0 (diary 2026-12-17). The comparison was
+worth more for the bugs it exposed here than for features to copy.
+
+Fixed: hangs/crashes on close (connection, pool, event channel); output blobs
+described as `blr_blob2` (FB6 snapshots since Dec 2026 reject the old form);
+TIMESTAMP an hour off on DST-change days; years 0–99 read/written as 19xx.
+
+Open, in order:
+1. SQL text, column names and errors ignore the connection charset. Verified:
+   a `'10€'` literal over WIN1252 or NONE is stored as UTF-8 bytes, silently.
+2. `Date` bound to TIMESTAMP WITH TIME ZONE is sent as zoneless local time.
+3. Feature candidates: exact numerics, query timeouts/cancel, skipping the ping
+   on recently used pool connections, string/Temporal dates, auth/crypt
+   negotiation, shared snapshots, optional fbclient backend. (The WONT DO on
+   #13 was about native *acceleration*; a backend is a separate question.)
+4. Last: re-run benchmarks against a pinned current node-firebird and refresh
+   the migration guide.
+
+Release note: v0.2.0 was tagged before the package.json bump, so its publish
+run found "no new packages" and succeeded without publishing. npm is at 0.1.0.
