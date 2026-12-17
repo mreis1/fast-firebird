@@ -74,6 +74,8 @@ export class Pool {
   private readonly validateOnAcquire: boolean;
   private readonly statementCacheMode: 'keep' | 'clear-on-release';
   private pendingCreates = 0;
+  /** The subset of `pendingCreates` started on behalf of queued waiters. */
+  private waiterCreates = 0;
   private closed = false;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -106,6 +108,10 @@ export class Pool {
     this.pendingCreates++;
     try {
       const conn = await this.newConnection();
+      if (this.closed) {
+        void conn.disconnect().catch(() => undefined);
+        return;
+      }
       this.idle.push({ conn, since: Date.now() });
     } finally {
       this.pendingCreates--;
@@ -114,6 +120,44 @@ export class Pool {
 
   private newConnection(): Promise<Attachment> {
     return connect(this.options);
+  }
+
+  /**
+   * Open connections for queued waiters while there is spare capacity. Needed
+   * whenever a slot frees up WITHOUT a reusable connection coming back (a dead
+   * one was discarded, a connect failed) — no release would ever wake them.
+   */
+  private serveWaiters(): void {
+    while (!this.closed && this.waiters.length > this.waiterCreates && this.size < this.max) {
+      this.pendingCreates++;
+      this.waiterCreates++;
+      void this.createForWaiter();
+    }
+  }
+
+  private async createForWaiter(): Promise<void> {
+    let conn: Attachment | null = null;
+    let failure: Error | null = null;
+    try {
+      conn = await this.newConnection();
+    } catch (err) {
+      failure = err instanceof Error ? err : new Error(String(err));
+    }
+    this.pendingCreates--;
+    this.waiterCreates--;
+    if (conn) {
+      // Same path as a returned connection: next waiter, else idle, and
+      // discarded if the pool closed meanwhile.
+      this.inUse.add(conn);
+      this.release(conn);
+      return;
+    }
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      waiter.reject(failure!);
+    }
+    this.serveWaiters();
   }
 
   private ensureSweep(): void {
@@ -162,20 +206,28 @@ export class Pool {
         } catch {
           this.inUse.delete(entry.conn);
           void entry.conn.disconnect().catch(() => undefined);
+          if (this.closed) break;
           continue;
         }
       }
+      if (this.closed) break; // close() already disconnected it
       return entry.conn;
     }
+    if (this.closed) throw new Error('Pool is closed');
 
     if (this.size < this.max) {
       this.pendingCreates++;
       try {
         const conn = await this.newConnection();
+        if (this.closed) {
+          void conn.disconnect().catch(() => undefined);
+          throw new Error('Pool is closed');
+        }
         this.inUse.add(conn);
         return conn;
       } finally {
         this.pendingCreates--;
+        this.serveWaiters(); // a failed connect frees its slot
       }
     }
 
@@ -196,6 +248,7 @@ export class Pool {
     if (!this.inUse.delete(conn)) return; // not ours / double release
     if (this.closed || !conn.isAlive) {
       void conn.disconnect().catch(() => undefined);
+      this.serveWaiters();
       return;
     }
     const clear = this.statementCacheMode === 'clear-on-release';
@@ -303,7 +356,11 @@ export class Pool {
     await this.close();
   }
 
-  /** Close every connection and reject pending waiters. */
+  /**
+   * Close every connection and reject pending waiters. Borrowed connections
+   * finish the operation currently on the wire; whatever their borrower issues
+   * next is rejected.
+   */
   async close(): Promise<void> {
     this.closed = true;
     if (this.sweepTimer) {

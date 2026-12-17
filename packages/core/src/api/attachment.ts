@@ -397,9 +397,10 @@ export class Attachment {
     return this.eventChannel.subscribe(names);
   }
 
-  /** @internal Called by the channel when its last subscription closes. */
-  detachEventChannel(): void {
-    this.eventChannel = null;
+  /** @internal Called by a channel when it shuts down or fails. */
+  detachEventChannel(channel: EventChannel): void {
+    // A replacement may already be installed — only forget the one that died.
+    if (this.eventChannel === channel) this.eventChannel = null;
   }
 
   async *queryStream<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): AsyncGenerator<T> {
@@ -459,30 +460,41 @@ export class Attachment {
     await this.disconnect();
   }
 
+  /**
+   * Detach and close. Waits for the operation currently on the wire (the
+   * protocol is strictly request/response, so a detach racing it would steal
+   * its reply and strand the caller); work issued afterwards is rejected.
+   */
   async disconnect(): Promise<void> {
     if (this.detached) return;
     this.detached = true;
     this.eventChannel?.closeAll();
     this.eventChannel = null;
-    this.session.inline?.clear();
-    try {
-      await detachDatabase(this.wire);
-    } catch {
-      // Connection already dead — closing the socket is all that's left.
-    } finally {
-      this.wire.close();
-    }
+    await this.withLock(async () => {
+      this.session.inline?.clear();
+      try {
+        await detachDatabase(this.wire);
+      } catch {
+        // Connection already dead — closing the socket is all that's left.
+      } finally {
+        this.wire.close();
+      }
+    });
   }
 
   /** Drops the attached database file on the server, then closes. */
   async dropDatabase(): Promise<void> {
     if (this.detached) throw new Error('Attachment already closed');
     this.detached = true;
-    try {
-      await dropDatabase(this.wire, this.dbHandle);
-    } finally {
-      this.wire.close();
-    }
+    this.eventChannel?.closeAll();
+    this.eventChannel = null;
+    await this.withLock(async () => {
+      try {
+        await dropDatabase(this.wire, this.dbHandle);
+      } finally {
+        this.wire.close();
+      }
+    });
   }
 }
 

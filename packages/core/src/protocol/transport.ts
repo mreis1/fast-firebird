@@ -107,7 +107,7 @@ export class Transport {
         clearTimeout(timer);
         resolve();
       });
-      socket.once('error', (err) => {
+      socket.on('error', (err) => {
         clearTimeout(timer);
         this.fail(err);
         reject(err);
@@ -216,8 +216,13 @@ export class Transport {
     this.socket.write(data);
   }
 
+  /**
+   * Close immediately. A read still awaiting bytes is rejected: no more data
+   * can arrive, so leaving it pending would hang its caller forever.
+   */
   close(): void {
     this.closed = true;
+    this.fail(new Error('Connection closed'));
     this.deflater?.destroy();
     this.inflater?.destroy();
     this.socket.destroy();
@@ -230,6 +235,7 @@ export class Transport {
    */
   endGracefully(timeoutMs = 400): Promise<void> {
     this.closed = true;
+    this.fail(new Error('Connection closed'));
     this.deflater?.destroy();
     this.inflater?.destroy();
     return new Promise<void>((resolve) => {
