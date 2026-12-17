@@ -88,6 +88,22 @@ services:
     volumes:
       - fast-firebird-test-fb6-data:/var/lib/firebird/data
 
+  # Tip of the Firebird 5 branch: upcoming point-release behavior before it
+  # ships (e.g. the Dec 2026 blob-id security fix). Opt-in, not part of fb:up:
+  #   docker compose -p fast-firebird-test -f docker/docker-compose.yml --profile snapshot up -d --wait fb5snap
+  fb5snap:
+    <<: *fb-common
+    profiles: [snapshot]
+    image: firebirdsql/firebird:5-snapshot
+    container_name: fast-firebird-test-fb5snap
+    ports:
+      - "127.0.0.1:30508:3050"
+    environment:
+      <<: *fb-env
+      FIREBIRD_CONF_WireCryptPlugin: ChaCha20, ChaCha, ChaCha64, Arc4
+    volumes:
+      - fast-firebird-test-fb5snap-data:/var/lib/firebird/data
+
   # Legacy_Auth server for testing the migration path (SRP disabled).
   fblegacy:
     <<: *fb-common
@@ -117,6 +133,8 @@ volumes:
     name: fast-firebird-test-fb4-data
   fast-firebird-test-fb5-data:
     name: fast-firebird-test-fb5-data
+  fast-firebird-test-fb5snap-data:
+    name: fast-firebird-test-fb5snap-data
   fast-firebird-test-fb6-data:
     name: fast-firebird-test-fb6-data
   fast-firebird-test-fblegacy-data:

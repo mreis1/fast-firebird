@@ -240,6 +240,13 @@ export function buildOutputBlr(descs: SqlVarDesc[]): Buffer {
         b.byte(Blr.timestamp);
         break;
       case SqlType.BLOB:
+        // blr_blob2, as fbclient sends — never a bare quad. The server grants
+        // this transaction access to a blob id when it sends it in a field
+        // declared as a blob; Firebird 6 (since the Dec 2026 security fix)
+        // refuses to open ids it sent in a quad. Words: subtype, charset (a
+        // blob's charset lives in desc.scale).
+        b.byte(Blr.blob2).word(d.subType).word(d.scale & 0xff);
+        break;
       case SqlType.QUAD:
       case SqlType.ARRAY:
         b.byte(Blr.quad).byte(0);
