@@ -12,6 +12,7 @@ import {
   WireCryptLevel,
 } from './constants.js';
 import { ParamBuffer } from './buffers.js';
+import { parseServerKeys, resolveAuthPlugins, resolveWireCryptPlugins, selectWireCryptPlugin } from './negotiate.js';
 import { computeProof, generateEphemeral, parseServerAuthData } from './auth/srp.js';
 import { legacyHash } from './auth/legacy.js';
 import { Arc4Filter } from './crypt/arc4.js';
@@ -26,9 +27,16 @@ export interface HandshakeOptions {
   wireCrypt: WireCryptLevel;
   /** Request zlib wire compression (server must have WireCompression on). */
   wireCompression?: boolean;
-  /** Wire-crypt plugin to request: Arc4 (default), ChaCha, ChaCha64. */
-  wireCryptPlugin?: string;
-  authPlugin?: string; // default: first of AUTH_PLUGIN_LIST
+  /**
+   * Wire-crypt preference: one plugin (then Arc4 as fallback) or an ordered
+   * allow-list. Default: Arc4, ChaCha64, ChaCha — the first one the server
+   * lists wins (see negotiate.ts).
+   */
+  wireCryptPlugin?: string | readonly string[];
+  /** Legacy single choice: moves this plugin to the front of the list. */
+  authPlugin?: string;
+  /** Ordered auth-plugin allow-list. Default: Srp256, Srp, Legacy_Auth. */
+  authPlugins?: readonly string[];
   /** @internal Deterministic SRP ephemeral seed — testing only. */
   srpSeed?: Buffer;
 }
@@ -40,6 +48,10 @@ export interface PendingAuth {
   password: string;
   /** Legacy_Auth DES-crypt token, when the plugin is Legacy_Auth. */
   legacyToken?: string;
+  /** Plugins the client allows (a server switch to anything else is refused). */
+  allowed: readonly string[];
+  /** CNCT_plugin_list / op_cont_auth plugin list as sent. */
+  pluginList: string;
 }
 
 export interface HandshakeResult {
@@ -62,6 +74,16 @@ export interface HandshakeResult {
   cryptPlugin: string | null;
   /** True when zlib wire compression was negotiated. */
   compressed: boolean;
+  /**
+   * Auth plugin in effect after the handshake. The attach step can still
+   * switch it (see `pendingAuth.plugin`, updated in place), so read
+   * `pendingAuth?.plugin ?? authPlugin` after attaching.
+   */
+  authPlugin: string;
+  /** The auth-plugin list offered, in order (first = the one data was sent for). */
+  authPlugins: readonly string[];
+  /** Wire-crypt plugins the server listed for the Symmetric key ([] if none). */
+  serverCryptPlugins: string[];
 }
 
 /** Split data into 254-byte chunks: [tag, len+1, step, ...chunk] each. */
@@ -99,7 +121,8 @@ interface AcceptPacket {
   data: Buffer;
   pluginName: string;
   isAuthenticated: boolean;
-  keys: string;
+  /** Raw p_acpt_keys clumplet blob (crypt key types the server knows). */
+  keys: Buffer;
 }
 
 async function readAccept(wire: WireConnection): Promise<AcceptPacket> {
@@ -117,12 +140,12 @@ async function readAccept(wire: WireConnection): Promise<AcceptPacket> {
   const architecture = await wire.readInt32();
   const type = await wire.readInt32();
   if (op === Op.accept) {
-    return { op, version, architecture, type, data: Buffer.alloc(0), pluginName: '', isAuthenticated: true, keys: '' };
+    return { op, version, architecture, type, data: Buffer.alloc(0), pluginName: '', isAuthenticated: true, keys: Buffer.alloc(0) };
   }
   const data = Buffer.from(await wire.readOpaque());
   const pluginName = await wire.readString();
   const isAuthenticated = (await wire.readInt32()) === 1;
-  const keys = await wire.readString();
+  const keys = Buffer.from(await wire.readOpaque()); // binary clumplets (may carry IVs)
   return { op, version, architecture, type, data, pluginName, isAuthenticated, keys };
 }
 
@@ -166,10 +189,24 @@ async function drainLegacyResponse(wire: WireConnection): Promise<void> {
   }
 }
 
+/** Refuse a server-chosen auth plugin outside the client's allow-list. */
+function assertAllowed(allowed: readonly string[], plugin: string): void {
+  if (!allowed.includes(plugin)) {
+    throw new FirebirdAuthError(
+      `Server requested auth plugin '${plugin}', which is not in the allowed list [${allowed.join(', ')}] (authPlugins option)`,
+    );
+  }
+}
+
 export async function performHandshake(wire: WireConnection, opts: HandshakeOptions): Promise<HandshakeResult> {
-  const isLegacy = opts.authPlugin === 'Legacy_Auth';
-  const plugin = isLegacy ? 'Legacy_Auth' : (opts.authPlugin ?? AUTH_PLUGIN_LIST.split(',')[0]!);
-  const pluginList = isLegacy ? 'Legacy_Auth' : AUTH_PLUGIN_LIST;
+  const allowed = resolveAuthPlugins(opts.authPlugin, opts.authPlugins);
+  const cryptPrefs = resolveWireCryptPlugins(opts.wireCryptPlugin);
+  const plugin = allowed[0]!;
+  // Legacy_Auth first = Legacy_Auth only: it is one-shot and yields no
+  // session key, so it is offered alone, exactly as `authPlugin:'Legacy_Auth'`
+  // always did.
+  const isLegacy = plugin === 'Legacy_Auth';
+  const pluginList = isLegacy ? 'Legacy_Auth' : allowed.join(',');
   const ephemeral = generateEphemeral(opts.srpSeed);
   // Legacy_Auth: the DES crypt hash IS the auth token (no SRP salt/key rounds).
   const legacyToken = isLegacy ? legacyHash(opts.password) : null;
@@ -207,9 +244,18 @@ export async function performHandshake(wire: WireConnection, opts: HandshakeOpti
   let pendingAuth: PendingAuth | null = null;
   let activePlugin = accept.pluginName || plugin;
   let serverData = accept.data;
-  let keys = accept.keys;
-  /** Raw p_resp_data clumplet blob carrying wire-crypt plugin IVs, if any. */
-  let serverKeyData: Buffer = Buffer.alloc(0);
+  /** Every server key blob seen (accept, op_cont_auth, auth-completing op_response). */
+  const keyBlobs: Buffer[] = [accept.keys];
+  /**
+   * True once the server's crypt-key list is final: after the auth-completing
+   * op_response (which carries it), or right away when the server did NOT
+   * answer op_cond_accept — it only sends op_cond_accept when it intends to
+   * encrypt (remote/server/server.cpp accept_connection: wireEncryption() →
+   * ConnectAuth AUTH_COND_ACCEPT); op_accept / op_accept_data mean its
+   * WireCrypt is Disabled for this client, so there is nothing to negotiate.
+   */
+  let keysComplete = accept.op !== Op.cond_accept;
+  if (!isLegacy && activePlugin !== 'Legacy_Auth') assertAllowed(allowed, activePlugin);
 
   if (isLegacy && (!accept.isAuthenticated || accept.op === Op.cond_accept)) {
     // Legacy_Auth is single-round: the DES hash was sent in CNCT_specific_data.
@@ -221,13 +267,21 @@ export async function performHandshake(wire: WireConnection, opts: HandshakeOpti
       // op_accept_data: the token rides in the attach DPB.
       dpbAuthData = legacyToken;
     }
-    pendingAuth = { ephemeral, plugin: 'Legacy_Auth', user: opts.user, password: opts.password, legacyToken: legacyToken! };
+    pendingAuth = {
+      ephemeral,
+      plugin: 'Legacy_Auth',
+      user: opts.user,
+      password: opts.password,
+      legacyToken: legacyToken!,
+      allowed,
+      pluginList,
+    };
   } else if (!accept.isAuthenticated || accept.op === Op.cond_accept) {
     // op_cond_accept with no data: server wants continuation rounds now.
     let rounds = 0;
     while (serverData.length === 0 && accept.op === Op.cond_accept && activePlugin !== 'Legacy_Auth') {
       if (++rounds > 4) throw new FirebirdAuthError('SRP negotiation did not converge');
-      sendContAuth(wire, ephemeral.publicHex, activePlugin);
+      sendContAuth(wire, ephemeral.publicHex, activePlugin, pluginList);
       const op = await wire.readOp();
       if (op === Op.response) {
         await wire.parseResponseBody();
@@ -237,14 +291,20 @@ export async function performHandshake(wire: WireConnection, opts: HandshakeOpti
       serverData = Buffer.from(await wire.readOpaque());
       const nextPlugin = await wire.readString();
       await wire.readString(); // plugin list
-      keys = await wire.readString();
-      if (nextPlugin) activePlugin = nextPlugin;
+      keyBlobs.push(Buffer.from(await wire.readOpaque()));
+      if (nextPlugin) {
+        assertAllowed(allowed, nextPlugin);
+        activePlugin = nextPlugin;
+      }
     }
 
     /** Set once the fallback token is sent; also rides into pendingAuth. */
     let fallbackToken: string | undefined;
 
     if (activePlugin === 'Legacy_Auth') {
+      // The server can name Legacy_Auth even when the client left it out
+      // (its last AuthServer plugin is always appended): refuse that here.
+      assertAllowed(allowed, 'Legacy_Auth');
       // Server steered straight to Legacy_Auth (picked it at accept, or
       // switched during the restart rounds) — e.g. the account only exists in
       // the legacy security database. One-shot: send the DES token.
@@ -273,19 +333,21 @@ export async function performHandshake(wire: WireConnection, opts: HandshakeOpti
           const op = await wire.readOp();
           if (op === Op.response) {
             const resp = await wire.parseResponseBody();
-            if (resp.data.length > 0) serverKeyData = resp.data; // may carry crypt IV
+            if (resp.data.length > 0) keyBlobs.push(resp.data); // crypt key types + IVs
+            keysComplete = true;
             break;
           }
           if (op === Op.cont_auth) {
             const data = Buffer.from(await wire.readOpaque());
             const nextPlugin = (await wire.readString()) || activePlugin;
             await wire.readString(); // plugin list
-            const nextKeys = await wire.readString();
-            if (nextKeys) keys = nextKeys;
+            const nextKeys = Buffer.from(await wire.readOpaque());
+            if (nextKeys.length > 0) keyBlobs.push(nextKeys);
             // Legacy_Auth is one-shot: any re-offer after the token = rejected.
             if (fallbackToken !== undefined) throw LOGIN_ERROR();
             if (data.length === 0 && nextPlugin === activePlugin) continue; // server proof (M2) — ignore
             if (attempted.has(nextPlugin)) throw LOGIN_ERROR();
+            assertAllowed(allowed, nextPlugin);
             attempted.add(nextPlugin);
             if (nextPlugin === 'Legacy_Auth') {
               // The SRP proof was rejected but the server offers Legacy_Auth —
@@ -306,7 +368,7 @@ export async function performHandshake(wire: WireConnection, opts: HandshakeOpti
             if (data.length === 0) {
               // Plugin switch without server data: re-offer our public key,
               // the salt+key for the new plugin follow in the next round.
-              sendContAuth(wire, ephemeral.publicHex, activePlugin);
+              sendContAuth(wire, ephemeral.publicHex, activePlugin, pluginList);
               continue;
             }
             const next = parseServerAuthData(data);
@@ -324,15 +386,36 @@ export async function performHandshake(wire: WireConnection, opts: HandshakeOpti
     // Attach-time continuation stays available in every path: the server can
     // still answer op_attach with op_cont_auth (FB3 crypt-off, or a plugin
     // switch after a DPB-carried proof).
-    pendingAuth = { ephemeral, plugin: activePlugin, user: opts.user, password: opts.password, legacyToken: fallbackToken };
+    pendingAuth = {
+      ephemeral,
+      plugin: activePlugin,
+      user: opts.user,
+      password: opts.password,
+      legacyToken: fallbackToken,
+      allowed,
+      pluginList,
+    };
   }
 
   // Wire encryption.
   let encrypted = false;
   let cryptPlugin: string | null = null;
+  let cryptRefusal: string | null = null;
+  const serverKeys = parseServerKeys(keyBlobs);
+  const serverCryptPlugins = [
+    ...new Set(serverKeys.filter((k) => k.type === 'Symmetric').flatMap((k) => k.plugins)),
+  ];
   const wantCrypt = opts.wireCrypt !== WireCryptLevel.disabled;
   if (wantCrypt && sessionKey) {
-    const plugin = selectCryptPlugin(keys, opts.wireCryptPlugin);
+    const choice = selectWireCryptPlugin(cryptPrefs, serverKeys, keysComplete);
+    if (choice.plugin === null) {
+      cryptRefusal =
+        choice.offered.length === 0
+          ? 'the server offers no wire encryption (its WireCrypt setting is probably Disabled)'
+          : `the server offers wire-crypt plugins [${choice.offered.join(', ')}] ` +
+            `and none of the client's [${cryptPrefs.join(', ')}] is usable (wireCryptPlugin option)`;
+    }
+    const plugin = choice.plugin;
     if (plugin) {
       cryptPlugin = plugin;
       wire.writer.int32(Op.crypt).string(plugin).string('Symmetric');
@@ -349,7 +432,7 @@ export async function performHandshake(wire: WireConnection, opts: HandshakeOpti
           // clumplet blob it sent with the auth-completing op_response
           // (TAG_PLUGIN_SPECIFIC), NOT in the op_crypt response. Engage crypt
           // BEFORE reading the op_crypt response, which arrives encrypted.
-          const iv = findPluginIv(serverKeyData, plugin);
+          const iv = choice.plugin !== null ? choice.iv : null;
           if (!iv) {
             throw new FirebirdAuthError(
               `Server did not advertise a ${plugin} IV; this server build only supports Arc4 wire encryption. ` +
@@ -375,7 +458,7 @@ export async function performHandshake(wire: WireConnection, opts: HandshakeOpti
     throw new FirebirdAuthError(
       pendingAuth?.plugin === 'Legacy_Auth'
         ? 'wireCrypt=required but the server authenticated via Legacy_Auth, which yields no session key for wire encryption'
-        : 'wireCrypt=required but wire encryption could not be established',
+        : `wireCrypt=required but wire encryption could not be established${cryptRefusal ? `: ${cryptRefusal}` : ''}`,
     );
   }
 
@@ -388,51 +471,10 @@ export async function performHandshake(wire: WireConnection, opts: HandshakeOpti
     encrypted,
     cryptPlugin,
     compressed,
+    authPlugin: pendingAuth?.plugin ?? (isLegacy ? 'Legacy_Auth' : activePlugin),
+    authPlugins: allowed,
+    serverCryptPlugins,
   };
-}
-
-/**
- * Choose the wire-crypt plugin to request.
- *
- * The Firebird servers we target send an EMPTY `keys` advertisement during the
- * accept (that channel is used for db-crypt key exchange, not a plain plugin
- * list), so there is no reliable capability signal. Arc4 ships with every
- * FB3+ server, so it is the safe default. ChaCha/ChaCha64 (FB4+) are opt-in
- * via `wireCryptPlugin`. When the server DOES advertise a plugin list we honor
- * it as a filter on the requested plugin.
- */
-const TAG_PLUGIN_SPECIFIC = 3;
-
-/**
- * Extract a wire-crypt plugin's IV from a server key-data clumplet blob
- * (`UnTagged` format: `[tag:1][len:1][data:len]`). A TAG_PLUGIN_SPECIFIC
- * entry holds `<plugin-name>\0<specific-data>`; for ChaCha the specific data
- * is the IV. Returns null when the plugin isn't present. See
- * firebird remote.cpp rem_port::addServerKeys.
- */
-function findPluginIv(blob: Buffer, plugin: string): Buffer | null {
-  let pos = 0;
-  while (pos + 2 <= blob.length) {
-    const tag = blob[pos]!;
-    const len = blob[pos + 1]!;
-    const data = blob.subarray(pos + 2, pos + 2 + len);
-    pos += 2 + len;
-    if (tag !== TAG_PLUGIN_SPECIFIC) continue;
-    const nul = data.indexOf(0);
-    if (nul <= 0) continue;
-    if (data.toString('latin1', 0, nul) === plugin) return Buffer.from(data.subarray(nul + 1));
-  }
-  return null;
-}
-
-function selectCryptPlugin(keys: string, requested?: string): string | null {
-  const want = requested ?? 'Arc4';
-  if (!keys) return want; // no advertisement → trust the request
-  const lower = keys.toLowerCase();
-  const advertised = (name: string) => new RegExp(`(^|[,\\s:\\0])${name}([,\\s\\0]|$)`).test(lower);
-  if (advertised(want.toLowerCase())) return want;
-  // Requested plugin not advertised: degrade to Arc4 if offered, else give up.
-  return advertised('arc4') ? 'Arc4' : null;
 }
 
 /**
@@ -452,8 +494,9 @@ export async function readResponseWithAuth(
       const data = Buffer.from(await wire.readOpaque());
       const nextPlugin = await wire.readString();
       await wire.readString(); // plugin list
-      await wire.readString(); // keys
+      await wire.readOpaque(); // keys
       const usePlugin = nextPlugin || pending.plugin;
+      assertAllowed(pending.allowed, usePlugin === 'Legacy_Auth' || pending.legacyToken ? 'Legacy_Auth' : usePlugin);
       if (usePlugin === 'Legacy_Auth' || pending.legacyToken) {
         // Legacy_Auth (chosen up front, or a server switch after a
         // DPB-carried SRP proof). One-shot: a re-offer after the token
@@ -465,13 +508,14 @@ export async function readResponseWithAuth(
         sendContAuth(wire, pending.legacyToken, 'Legacy_Auth', 'Legacy_Auth');
         continue;
       }
+      pending.plugin = usePlugin;
       if (data.length === 0) {
-        sendContAuth(wire, pending.ephemeral.publicHex, usePlugin);
+        sendContAuth(wire, pending.ephemeral.publicHex, usePlugin, pending.pluginList);
         continue;
       }
       const { salt, serverKeyHex } = parseServerAuthData(data);
       const proof = computeProof(usePlugin, pending.user, pending.password, salt, pending.ephemeral, serverKeyHex);
-      sendContAuth(wire, proof.proofHex, usePlugin);
+      sendContAuth(wire, proof.proofHex, usePlugin, pending.pluginList);
       continue;
     }
     throw new FirebirdProtocolError(`Unexpected op ${op} while awaiting response`);

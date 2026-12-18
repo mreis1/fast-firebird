@@ -2,6 +2,7 @@ export { connect, create as createDatabase, Attachment, type ConnectInput } from
 export { Transaction, type RestartOptions } from './api/transaction.js';
 export { PreparedStatement } from './api/prepared.js';
 export { Pool, createPool, type PoolOptions, type PoolStats } from './pool/pool.js';
+export { SharedSnapshot, type SharedSnapshotOptions } from './pool/snapshot.js';
 export {
   parseScript,
   classifyStatement,
@@ -51,6 +52,13 @@ export {
   type BatchRows,
 } from './api/batch.js';
 export type { FirebirdConnectionOptions, LegacyOptionAliases, WireCryptOption, BlobMode, BlobColumnModes, BlobsOption, BlobReadAheadOption } from './api/options.js';
+export {
+  clearAuthPluginMemory,
+  DEFAULT_AUTH_PLUGINS,
+  DEFAULT_WIRE_CRYPT_PLUGINS,
+  type AuthPluginName,
+  type WireCryptPluginName,
+} from './protocol/negotiate.js';
 export {
   FirebirdError,
   FirebirdAuthError,

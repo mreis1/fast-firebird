@@ -194,6 +194,21 @@ export const enum Tpb {
   no_rec_version = 18,
   no_auto_undo = 20,
   lock_timeout = 21,
+  /** FB4+: READ COMMITTED READ CONSISTENCY (statement-level snapshot). consts_pub.h:274 */
+  read_consistency = 22,
+  /** FB4+: start a SNAPSHOT transaction at an existing snapshot number. consts_pub.h:275 */
+  at_snapshot_number = 23,
+}
+
+// ── Transaction info items (op_info_transaction) — inf_pub.h:451-469 ───────
+export const enum TraInfo {
+  end = 1,
+  truncated = 2,
+  error = 3,
+  id = 4,
+  isolation = 8,
+  /** FB4+: the transaction's snapshot (commit) number. */
+  snapshot_number = 12,
 }
 
 // ── SQL info items (op_prepare_statement / op_info_sql) ────────────────────

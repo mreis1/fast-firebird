@@ -23,8 +23,18 @@ await tx.commit();
 ```
 
 Options cover isolation (`snapshot`, `serializable`, `readCommitted`,
-`readCommittedNoRecVersion`), read-only mode, and lock-wait behavior
-(`wait: seconds | false | true`, where `true` is Firebird's unbounded wait).
+`readCommittedNoRecVersion`, and on Firebird 4+ `readCommittedReadConsistency`),
+read-only mode, lock-wait behavior (`wait: seconds | false | true`, where
+`true` is Firebird's unbounded wait) and, on Firebird 4+, `atSnapshotNumber`
+(see [shared snapshots](#shared-snapshots-firebird-4)).
+
+`readCommittedReadConsistency` sends `isc_tpb_read_consistency`: every
+statement reads one stable snapshot taken when it starts, instead of seeing
+rows that other transactions commit while it runs. A Firebird 4+ server with
+`ReadConsistency = 1` in `firebird.conf` (the shipped default) already forces
+this mode on every READ COMMITTED transaction; the option makes it explicit
+and keeps it when the server setting is off. On Firebird 3 it throws a clear
+error before anything is sent.
 
 `restart` reuses the same `Transaction` object (its `handle` changes) — handy
 for long-running loops that periodically checkpoint. Lazy blob handles from
@@ -65,6 +75,37 @@ The pool passes connect options through, so pooled connections inherit the
 same defaults. `executeBatch` is the one exception: it always opens its
 implicit transaction read-write (batch is DML by contract and is not
 upgrade-replayed).
+
+## Shared snapshots (Firebird 4+)
+
+Firebird 4 lets a SNAPSHOT transaction start *at the snapshot of another
+transaction that is still running* (`isc_tpb_at_snapshot_number`). Several
+connections then read exactly the same database state: rows committed after
+the first transaction started are invisible to all of them.
+
+```ts
+// By hand, on any two connections to the same database:
+const source = await db1.startTransaction({ readOnly: true });
+const n = await source.getSnapshotNumber();          // bigint, one round trip
+const follower = await db2.startTransaction({ readOnly: true, atSnapshotNumber: n });
+// … source and follower see identical data …
+await follower.commit();
+await source.commit();
+```
+
+- `tx.getSnapshotNumber()` asks the server with `op_info_transaction` /
+  `fb_info_tra_snapshot_number` — no statement prepare, unlike
+  `select rdb$get_context('SYSTEM', 'SNAPSHOT_NUMBER') from rdb$database`.
+- `atSnapshotNumber` needs `isolation: 'snapshot'` (the default); with a READ
+  COMMITTED or `serializable` isolation the driver throws before sending.
+- The source transaction must still be active when the follower starts;
+  afterwards the server answers *"Transaction's base snapshot number does not
+  exist"*. Once started, the follower keeps the snapshot alive on its own.
+- On Firebird 3 both throw a clear "requires Firebird 4+" error.
+
+With a pool, `pool.snapshot` and `pool.mapSnapshot` do the bookkeeping —
+consistent **parallel** reads across connections (see
+[Pooling](./pooling#consistent-parallel-reads-pool-snapshot)).
 
 ## Nested transactions (savepoints)
 

@@ -83,7 +83,7 @@ transaction scoping, the statement-cache metadata-pinning caveat), and the
 - **Streaming** — `queryStream` async iterator with batch-level backpressure
 - **Blobs** — eager or lazy (per subtype, per column), 64KB segments with cross-blob pipelining, partial reads (`head()`) with resume, streaming reads/writes, read-ahead for streams, batch prefetch, `toFile()`, FB5/FB6 inline blobs (small blobs cost zero round trips)
 - **Types** — every scalar type including DECFLOAT(16/34), INT128, and zone-preserving `ZonedDate`
-- **Transactions** — isolation/read-only/lock-wait options, connection-wide `defaultTransaction`, `restart()`, nested transactions via savepoints, opt-in RO→RW auto-upgrade, `await using` support
+- **Transactions** — isolation/read-only/lock-wait options, connection-wide `defaultTransaction`, `restart()`, nested transactions via savepoints, opt-in RO→RW auto-upgrade, `await using` support, FB4+ READ CONSISTENCY and shared snapshots (`pool.mapSnapshot`: consistent parallel reads across connections)
 - **Ecosystem** — connection pool, `POST_EVENT` listener, Services API (server info, gstat, gbak backup/restore, nbackup incremental backup/restore), isql-faithful script runner (client commands processed driver-side: `COMMIT`/`ROLLBACK`, `SET TRANSACTION`, `SET AUTODDL`, `RECONNECT`), Drizzle ORM adapter (with nested transactions, plain-SQL migrator, RDB$ introspection → schema codegen), legacy `CHARSET NONE` transcoding toolkit
 
 ## Queries
@@ -632,6 +632,20 @@ const parts = await pool.map(idRanges, (conn, range) =>
 (A lazy `Blob` handle is bound to the connection+transaction that produced it,
 so parallelize by running the *query* per partition — not by sharing handles.)
 
+On Firebird 4+, `pool.mapSnapshot` does the same but every partition reads
+the **same database snapshot** (`isc_tpb_at_snapshot_number`): rows committed
+while the partitions run are invisible to all of them, so the parts add up.
+`pool.snapshot(async (snap) => …)` gives the same guarantee for any mix of
+`snap.use` / `snap.map` calls, and `tx.getSnapshotNumber()` +
+`startTransaction({ atSnapshotNumber })` share a snapshot by hand.
+
+```ts
+const parts = await pool.mapSnapshot(idRanges, (tx, range) =>
+  tx.query('select * from big where id between ? and ?', [range.lo, range.hi]),
+  { concurrency: 4 },
+);
+```
+
 ## Drizzle ORM adapter
 
 `@fast-firebird/drizzle` plugs the driver into [Drizzle](https://orm.drizzle.team):
@@ -844,11 +858,20 @@ canary test watches for the arrival of upstream JSON support.
 
 ## Authentication, encryption & compression
 
-`wireCrypt` is `'enabled'` by default (Arc4 negotiated; `'required'` /
-`'disabled'` available). ChaCha/ChaCha64 are negotiated on FB4+ via
-`wireCryptPlugin`. `wireCompression` (zlib) is off by default and requires
+`wireCrypt` is `'enabled'` by default (`'required'` / `'disabled'`
+available). `wireCompression` (zlib) is off by default and requires
 `WireCompression = true` on the server; when both are on, the wire is
 compressed then encrypted, matching fbclient.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `wireCrypt` | `'enabled'` | Encrypt when the server offers it; `'required'` fails otherwise, `'disabled'` never encrypts. |
+| `wireCryptPlugin` | `['Arc4', 'ChaCha64', 'ChaCha']` | Cipher preference matched against the list the server sends; one name falls back to Arc4, an array is exact (`['ChaCha64', 'ChaCha']` on FB4+). |
+| `authPlugins` | `['Srp256', 'Srp', 'Legacy_Auth']` | Ordered auth allow-list; `['Srp256', 'Srp']` excludes Legacy_Auth (enforced client-side, even when the server asks for it). |
+| `authPlugin` | — | Put one plugin first; alone, `'Legacy_Auth'` = Legacy_Auth only. |
+| `rememberAuthPlugin` | `true` | Offer the plugin the server accepted last time (per host:port + user) first; saves a round trip when the server declines the first one. |
+
+See the [security guide](docs/guide/security.md) for the negotiation details.
 
 For migrating from legacy setups (`AuthServer = Legacy_Auth`):
 

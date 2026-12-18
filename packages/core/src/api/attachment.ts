@@ -12,13 +12,21 @@ import {
   type Row,
   type SessionContext,
 } from './session.js';
-import { FirebirdBlobError, FirebirdConnectionError } from './errors.js';
+import { FirebirdAuthError, FirebirdBlobError, FirebirdConnectionError, FirebirdError } from './errors.js';
 import { StatementCache } from './statement-cache.js';
 import { InlineBlobCache } from './inline-cache.js';
 import { PreparedStatement } from './prepared.js';
 import { Transaction } from './transaction.js';
 import { blobsMayProduceLazy, resolveOptions, type FirebirdConnectionOptions, type LegacyOptionAliases, type ResolvedOptions } from './options.js';
 import { Op } from '../protocol/constants.js';
+import {
+  authMemoryKey,
+  forgetAuthPlugin,
+  preferPlugin,
+  recallAuthPlugin,
+  rememberAuthPlugin,
+  resolveAuthPlugins,
+} from '../protocol/negotiate.js';
 import { executeScript, type ExecuteScriptOptions, type ScriptExecutionResult } from '../script/execute.js';
 import { EventChannel, type EventListener } from '../events/events.js';
 import { rewriteNamedParams, type QueryParams } from './named-params.js';
@@ -131,10 +139,37 @@ export class Attachment {
     return new Attachment(wire, opts, hs, handle);
   }
 
-  /** Connect + handshake + attach/create from already-resolved options. */
+  /**
+   * Connect + handshake + attach/create from already-resolved options, with
+   * the remembered auth plugin (per host:port + user) offered first. If that
+   * reordered attempt fails authentication, forget it and retry ONCE in the
+   * configured order — a remembered plugin never turns into a lockout.
+   */
   private static async establish(
     opts: ResolvedOptions,
     mode: 'attach' | 'create',
+  ): Promise<{ wire: WireConnection; hs: HandshakeResult; handle: number }> {
+    const memoKey =
+      opts.rememberAuthPlugin && opts.authPlugin === undefined ? authMemoryKey(opts.host, opts.port, opts.user) : null;
+    const configured = resolveAuthPlugins(opts.authPlugin, opts.authPlugins);
+    const hinted = memoKey ? preferPlugin(configured, recallAuthPlugin(memoKey)) : configured;
+    const reordered = hinted[0] !== configured[0];
+    let result: { wire: WireConnection; hs: HandshakeResult; handle: number };
+    try {
+      result = await Attachment.establishWith(opts, mode, hinted);
+    } catch (err) {
+      if (!reordered || !isAuthFailure(err)) throw err;
+      forgetAuthPlugin(memoKey!);
+      result = await Attachment.establishWith(opts, mode, configured);
+    }
+    if (memoKey) rememberAuthPlugin(memoKey, result.hs.pendingAuth?.plugin ?? result.hs.authPlugin);
+    return result;
+  }
+
+  private static async establishWith(
+    opts: ResolvedOptions,
+    mode: 'attach' | 'create',
+    authPlugins: readonly string[],
   ): Promise<{ wire: WireConnection; hs: HandshakeResult; handle: number }> {
     const transport = await Transport.connect({
       host: opts.host,
@@ -154,7 +189,7 @@ export class Attachment {
           wireCrypt: opts.wireCrypt,
           wireCompression: opts.wireCompression,
           wireCryptPlugin: opts.wireCryptPlugin,
-          authPlugin: opts.authPlugin,
+          authPlugins,
           srpSeed: opts.srpSeed,
         });
         const handle =
@@ -217,6 +252,11 @@ export class Attachment {
   /** Negotiated wire-crypt plugin (Arc4/ChaCha/ChaCha64), or null. */
   get wireCryptPlugin(): string | null {
     return this.handshake.cryptPlugin;
+  }
+
+  /** Auth plugin the server accepted (Srp256, Srp or Legacy_Auth). */
+  get authPlugin(): string {
+    return this.handshake.pendingAuth?.plugin ?? this.handshake.authPlugin;
   }
 
   get wireCompressed(): boolean {
@@ -525,4 +565,15 @@ export function connect(options: ConnectInput): Promise<Attachment> {
 
 export function create(options: ConnectInput): Promise<Attachment> {
   return Attachment.open(options, 'create');
+}
+
+/** isc_login (jrd.h msg 152) and isc_login_error (msg 786, "Error occurred during login"). */
+const LOGIN_CODES = new Set([335544472, 335545106]);
+
+/** An authentication refusal (vs network/timeout/other failures). */
+function isAuthFailure(err: unknown): boolean {
+  return (
+    err instanceof FirebirdAuthError ||
+    (err instanceof FirebirdError && err.gdsCode !== undefined && LOGIN_CODES.has(err.gdsCode))
+  );
 }

@@ -82,6 +82,7 @@ export class Service {
         wireCompression: opts.wireCompression,
         wireCryptPlugin: opts.wireCryptPlugin,
         authPlugin: opts.authPlugin,
+        authPlugins: opts.authPlugins,
       });
       const spb = buildAttachSpb(opts.user, hs.dpbAuthData);
       wire.writer.int32(Op.service_attach).int32(0).string(SERVICE_MGR).opaque(spb);
