@@ -4,6 +4,7 @@ import type { TransactionOptions } from '../protocol/transaction.js';
 import type { QueryResult, Row } from '../api/session.js';
 import type { QueryParams } from '../api/named-params.js';
 import type { BatchOptions, BatchResult, BatchRows } from '../api/batch.js';
+import { runSharedSnapshot, type SharedSnapshot, type SharedSnapshotOptions } from './snapshot.js';
 
 export interface PoolOptions extends ConnectInput {
   /** Connections kept warm even when idle. Default 0. */
@@ -335,6 +336,54 @@ export class Pool {
     };
     await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
     return results;
+  }
+
+  /** Hard ceiling on open connections (the `max` option). */
+  get maxConnections(): number {
+    return this.max;
+  }
+
+  /**
+   * Firebird 4+: run `fn` with ONE database snapshot shared by several pooled
+   * connections — consistent parallel reads. A leader connection starts a
+   * SNAPSHOT transaction and reads its snapshot number; `snap.use` /
+   * `snap.map` start their transactions on other pooled connections at that
+   * same number (`isc_tpb_at_snapshot_number`), so every participant sees
+   * exactly the same committed data. The leader transaction stays open until
+   * `fn` settles, then commits (rolls back on error); read-only by default.
+   * Throws a clear error on Firebird 3.
+   *
+   * ```ts
+   * const [orders, totals] = await pool.snapshot((snap) =>
+   *   Promise.all([
+   *     snap.use((tx) => tx.query('select * from orders')),
+   *     snap.use((tx) => tx.query('select sum(amount) from order_lines')),
+   *   ]),
+   * );
+   * ```
+   */
+  snapshot<T>(fn: (snap: SharedSnapshot) => Promise<T>, options?: SharedSnapshotOptions): Promise<T> {
+    return runSharedSnapshot(this, fn, options);
+  }
+
+  /**
+   * Firebird 4+: `map` over `items` with every call reading the SAME database
+   * snapshot (see `snapshot`). With `concurrency: n` it uses the leader plus
+   * n−1 pooled connections, one transaction each for all its items.
+   *
+   * ```ts
+   * const parts = await pool.mapSnapshot(ranges, (tx, [lo, hi]) =>
+   *   tx.query('select * from big where id between ? and ?', [lo, hi]),
+   * { concurrency: 4 });
+   * ```
+   */
+  mapSnapshot<T, R>(
+    items: readonly T[],
+    fn: (tx: Transaction, item: T, index: number) => Promise<R>,
+    opts: { concurrency?: number } & SharedSnapshotOptions = {},
+  ): Promise<R[]> {
+    const { concurrency, ...txOptions } = opts;
+    return this.snapshot((snap) => snap.map(items, fn, { concurrency }), txOptions);
   }
 
   query<T = Row>(sql: string, params: QueryParams = []): Promise<T[]> {

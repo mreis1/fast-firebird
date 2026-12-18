@@ -2,6 +2,7 @@ import {
   commitTransaction,
   rollbackTransaction,
   startTransaction,
+  transactionSnapshotNumber,
   type TransactionOptions,
 } from '../protocol/transaction.js';
 import { runStatement, streamRows, type QueryOptions, type QueryResult, type RunContext, type Row } from './session.js';
@@ -25,7 +26,13 @@ export interface RestartOptions extends TransactionOptions {
 
 /** Keys that constitute a transaction strategy (vs the `action` control). */
 function hasStrategy(o: RestartOptions): boolean {
-  return o.isolation !== undefined || o.readOnly !== undefined || o.wait !== undefined || o.autoCommit !== undefined;
+  return (
+    o.isolation !== undefined ||
+    o.readOnly !== undefined ||
+    o.wait !== undefined ||
+    o.autoCommit !== undefined ||
+    o.atSnapshotNumber !== undefined
+  );
 }
 
 export class Transaction {
@@ -55,6 +62,19 @@ export class Transaction {
 
   get isFinished(): boolean {
     return this.finished;
+  }
+
+  /**
+   * Firebird 4+: this transaction's snapshot number (one round trip via
+   * `op_info_transaction`, no statement). Hand it to another connection's
+   * `startTransaction({ atSnapshotNumber })` while this transaction is still
+   * active and both read the same database state. Meaningful for SNAPSHOT
+   * transactions; a READ COMMITTED transaction takes a fresh snapshot per
+   * statement. Throws on Firebird 3.
+   */
+  async getSnapshotNumber(): Promise<bigint> {
+    this.assertActive();
+    return this.att.withLock(() => transactionSnapshotNumber(this.att.wire, this.handle));
   }
 
   /** True once `autoUpgradeReadOnly` has promoted this transaction to read-write. */

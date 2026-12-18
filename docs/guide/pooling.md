@@ -95,3 +95,60 @@ const parts = await pool.map(idRanges, (conn, range) =>
 
 (A lazy `Blob` handle is bound to the connection+transaction that produced it,
 so parallelize by running the *query* per partition — not by sharing handles.)
+
+Each `pool.map` call runs in its own transaction, so partitions can see
+different data if other connections commit meanwhile. For a consistent view,
+use `pool.mapSnapshot`.
+
+## Consistent parallel reads: `pool.snapshot`
+
+On Firebird 4+, `pool.snapshot` opens ONE database snapshot and shares it
+across pooled connections (`isc_tpb_at_snapshot_number`, see
+[Transactions](./transactions#shared-snapshots-firebird-4)). Every
+participant reads exactly the same committed data, so a report split over
+four connections adds up as if it ran in one transaction:
+
+```ts
+// map over items, all reading the same snapshot:
+const parts = await pool.mapSnapshot(idRanges, (tx, range) =>
+  tx.query('select * from big where id between ? and ?', [range.lo, range.hi]),
+  { concurrency: 4 },
+);
+
+// or compose freely:
+const [orders, total] = await pool.snapshot(async (snap) => {
+  console.log(snap.snapshotNumber);              // bigint
+  return Promise.all([
+    snap.use((tx) => tx.query('select * from orders')),
+    snap.use((tx) => tx.queryOne('select sum(amount) as s from order_lines')),
+  ]);
+});
+```
+
+```
+pool.snapshot(fn)
+  leader conn ── start SNAPSHOT tx ── getSnapshotNumber() = N ──────────── commit
+                         │
+  snap.use / snap.map ── conn 2: start tx at N ── reads ── commit
+                     ── conn 3: start tx at N ── reads ── commit
+```
+
+| API | What it does |
+| --- | --- |
+| `pool.snapshot(fn, { readOnly?, wait? })` | Borrows a leader connection, starts a SNAPSHOT transaction, reads its number, runs `fn(snap)`, then commits (rolls back on error) and releases. |
+| `pool.mapSnapshot(items, fn, { concurrency?, readOnly?, wait? })` | `snapshot` + `snap.map`. |
+| `snap.map(items, (tx, item, i) => …, { concurrency? })` | Worker 0 runs on the leader transaction; each other worker borrows ONE connection and starts ONE transaction for all its items, so `concurrency: n` costs n−1 extra transactions, not one per item. After the first failure no new items start; it waits for the running ones, then rejects with that error. |
+| `snap.use((tx, conn) => …)` | One borrowed connection, one transaction at the snapshot, committed after `fn`. |
+| `snap.begin(conn)` | Start a transaction at the snapshot on a connection you hold; you commit it. |
+| `snap.transaction`, `snap.connection`, `snap.snapshotNumber` | The leader transaction, its connection, and the shared number. |
+
+Notes:
+
+- Read-only by default (`readOnly: false` to allow writes). The participants
+  never auto-upgrade, because a restart would leave the snapshot.
+- `snap` is valid only inside the callback; using it later throws.
+- Each participant holds a pooled connection, and the leader holds one for
+  the whole callback: do not call `snap.use` from inside a `snap.map`
+  callback (a nested borrow can wait for the pool forever).
+- Firebird 3: `pool.snapshot` / `pool.mapSnapshot` throw a clear "require
+  Firebird 4+" error.
