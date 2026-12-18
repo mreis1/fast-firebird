@@ -289,8 +289,8 @@ export type ParamValue =
   | boolean
   // A Date bound to a timezone-naive TIMESTAMP/DATE/TIME uses its LOCAL
   // wall-clock components (getFullYear()/getHours(), …), not the UTC instant
-  // toISOString() prints. Naive columns have no zone — for instants use
-  // TIMESTAMP WITH TIME ZONE (see ZonedDate / the timeZones option).
+  // toISOString() prints. Bound to a WITH TIME ZONE parameter, prepareParams
+  // turns it into ZonedDate(date, '+00:00') first: the exact instant.
   | Date
   | ZonedDate
   | Buffer

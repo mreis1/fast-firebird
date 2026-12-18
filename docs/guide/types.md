@@ -13,7 +13,7 @@ Firebird 4 additions that trip up older drivers.
 | `DECFLOAT(16/34)` | `string` (exact, incl. `'Infinity'`/`'NaN'`) | `string`, `number` |
 | `CHAR`, `VARCHAR` | `string` | `string` |
 | `DATE`, `TIME`, `TIMESTAMP` | `Date` | `Date` |
-| `TIME/TIMESTAMP WITH TIME ZONE` | `Date` (or `ZonedDate`, see below) | `Date`, `ZonedDate` |
+| `TIME/TIMESTAMP WITH TIME ZONE` (FB4+) | `Date` (or `ZonedDate`, see below) | `Date` (exact instant, zone `+00:00`), `ZonedDate` |
 | `BOOLEAN` | `boolean` | `boolean` |
 | `BLOB` | `Buffer`/`string` (eager) or `Blob` handle | `Buffer`, `string`, `Readable`/`AsyncIterable` |
 
@@ -30,8 +30,56 @@ semantics for a column that has no zone, but *not* the UTC instant that
 with `toISOString()` will look two hours off from what lands in the column.
 Decoding is symmetric (naive values come back as local-wall-clock `Date`s), so
 round-trips are lossless. For instant semantics use `TIMESTAMP WITH TIME ZONE`
-(bind a `ZonedDate` or a `Date`).
+(next section).
 :::
+
+## Binding a `Date` to `WITH TIME ZONE` (FB4+)
+
+A `Date` is an instant. Bound to a `TIMESTAMP WITH TIME ZONE` parameter it is
+stored as **that exact instant, with zone `+00:00`**, whatever the process time
+zone (`TZ`) and the session time zone (`SET TIME ZONE`) are. Every path does the
+same: `query`, `execute`, prepared statements, streams, transactions,
+`executeBatch` and Drizzle. node-postgres, Jaybird and node-firebird bind an
+instant the same way.
+
+```ts
+// App in Europe/Paris, session time zone UTC.
+const at = new Date('2026-12-18T10:00:00Z');
+await db.execute('insert into events (id, ts) values (?, ?)', [1, at]);
+await db.query("select cast(ts at time zone 'UTC' as varchar(40)) as s from events");
+// [{ S: '2026-12-18 10:00:00.0000 UTC' }]
+```
+
+::: warning Changed in 0.2.1
+Before 0.2.1, `query`/`execute` sent the `Date` without a zone, as local
+wall-clock time, and the server read it in the **session** time zone. In the
+example above that stored `11:00 UTC`, one hour off, while `executeBatch`
+stored `10:00`. Rows written by those versions are off by
+(session offset − app offset) whenever the two zones differed. When they were
+equal, the instant was right but the stored zone was the session's; it is now
+`+00:00`, which shows in `EXTRACT(HOUR …)`, in `cast(… as varchar)` and in
+`timeZones: 'zoned'` reads.
+:::
+
+| You bind | Stored |
+|---|---|
+| `Date` → `TIMESTAMP WITH TIME ZONE` | the instant, zone `+00:00` |
+| `Date` → `TIME WITH TIME ZONE` | the UTC time of day, zone `+00:00` |
+| `ZonedDate` → either | the instant, in its own zone (use it to keep a named zone) |
+| `Date` → `TIMESTAMP`/`DATE`/`TIME` | local wall-clock (unchanged, see the warning above) |
+
+The driver picks the encoding from the type the server describes for each
+parameter. Where the server describes a zoned value **without** a zone, the
+`Date` goes as local wall-clock and the server applies the session time zone:
+
+- `SET BIND OF TIME ZONE TO LEGACY`, a `set_bind` DPB entry, or
+  `DataTypeCompatibility = 2.5 / 3.0` in the server config;
+- a parameter inside an expression, such as `ts > dateadd(1 day to ?)`.
+
+There, bind a `ZonedDate`, or write `cast(? as timestamp with time zone)`.
+`TIME WITH TIME ZONE` with a named zone depends on the date the server assumes
+for daylight saving: prefer `TIMESTAMP WITH TIME ZONE` (Jaybird gives the same
+advice).
 
 ## Zone-preserving time zone types (FB4+)
 
@@ -52,7 +100,9 @@ await db.execute('insert into events (ts) values (?)',
 
 Named zones come from a table generated from the Firebird source (637 zones,
 tzdata 2026b); offsets decode as `±HH:MM`. Connection-level option (column
-readers are cached per statement).
+readers are cached per statement). A plain `Date` parameter reads back with zone
+`+00:00`; node-firebird writes the named zone `UTC` instead, so rows written by
+the two drivers show different zone names for the same instant.
 
 ## DECFLOAT and INT128
 

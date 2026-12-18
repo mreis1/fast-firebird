@@ -33,7 +33,10 @@ const rows = await orm.select().from(users).where(eq(users.id, 1));
 Firebird is Postgres-shaped, so the adapter reuses Drizzle's pg-core query
 builder with a Firebird dialect (parameter binding, `FIRST/SKIP` pagination,
 `RETURNING`) and Firebird-correct date/time/blob column types. Nested
-`tx.transaction()` works via savepoints. 88 integration tests against FB 3/4/5/6.
+`tx.transaction()` works via savepoints. A `Date` written to a
+`TIMESTAMP WITH TIME ZONE` column keeps its exact instant (zone `+00:00`);
+introspection maps such columns to `timestamp()`, so a schema generated from it
+creates a naive column. 88 integration tests against FB 3/4/5/6.
 
 ## Relational queries
 

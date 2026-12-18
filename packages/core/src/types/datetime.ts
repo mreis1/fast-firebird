@@ -66,8 +66,8 @@ export function decodeTimestamp(days: number, fractions: number): Date {
  * A JS `Date` binds to a timezone-naive TIMESTAMP as LOCAL wall-clock
  * components (`getFullYear()`/`getHours()`, …) — the right semantics for a
  * column with no zone, but NOT the UTC instant `toISOString()` prints. For
- * instant semantics use TIMESTAMP WITH TIME ZONE (bind a `ZonedDate`, or a
- * `Date` under `timeZones` handling).
+ * instant semantics use TIMESTAMP WITH TIME ZONE: a `Date` bound there is
+ * sent as its exact instant with zone +00:00 (a `ZonedDate` keeps its zone).
  */
 export function encodeTimestamp(value: Date): { days: number; fractions: number } {
   const days = dateToDays(value.getFullYear(), value.getMonth() + 1, value.getDate());

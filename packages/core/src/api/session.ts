@@ -12,6 +12,7 @@ import { nextFetchCount } from '../protocol/fetch-plan.js';
 import { readBlobs, writeBlob, writeBlobStream } from '../protocol/blob.js';
 import { BlobRef, DecFloatVal, makeColumnReader, type ParamValue } from '../protocol/msgcodec.js';
 import { encodeDecFloat } from '../types/decfloat.js';
+import { ZonedDate } from '../types/zoned-date.js';
 import { resolveTextCodec, type TextCodec, type TextCodecOptions } from '../charset/decoder.js';
 import { StatementCache } from './statement-cache.js';
 import { expandStarSql } from './expand-star.js';
@@ -442,6 +443,9 @@ function isBlobStreamSource(v: unknown): v is AsyncIterable<Buffer | string> {
   return typeof v === 'object' && v !== null && typeof (v as AsyncIterable<unknown>)[Symbol.asyncIterator] === 'function';
 }
 
+const isZonedType = (t: number): boolean =>
+  t === SqlType.TIMESTAMP_TZ || t === SqlType.TIMESTAMP_TZ_EX || t === SqlType.TIME_TZ || t === SqlType.TIME_TZ_EX;
+
 /** Validate arity, upload blob params, and build the text encoder. */
 export async function prepareParams(
   ctx: SessionContext,
@@ -480,6 +484,14 @@ export async function prepareParams(
       // Native DECFLOAT encoding: a JS number would otherwise be sent as a
       // binary double (lossy — '0.1' would pick up binary-rounding noise).
       prepared[i] = new DecFloatVal(encodeDecFloat(String(v), d.type === SqlType.DEC16 ? 8 : 16));
+    } else if (v instanceof Date && isZonedType(d.type)) {
+      // A Date is an instant. Bound to a WITH TIME ZONE parameter it is sent
+      // as that instant with zone +00:00, as executeBatch, node-postgres and
+      // Jaybird do. Sent zoneless (blr_timestamp, local wall-clock), the
+      // server would read it in the SESSION time zone: wrong by the gap
+      // between the app's and the session's zones.
+      if (Number.isNaN(v.getTime())) throw new FirebirdError(`Parameter ${i + 1}: invalid Date`);
+      prepared[i] = new ZonedDate(v, '+00:00');
     } else if (v != null && d.type === SqlType.INT128 && typeof v === 'string' && /^[+-]?\d+$/.test(v)) {
       // Integer string bound to INT128 → bigint (native 128-bit wire encoding).
       prepared[i] = BigInt(v);

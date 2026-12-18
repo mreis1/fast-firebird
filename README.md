@@ -504,6 +504,14 @@ await db.execute('insert into events (ts) values (?)',
   [new ZonedDate(new Date('2026-07-13T14:30:00Z'), 'Europe/Lisbon')]);  // round-trips zone + instant
 ```
 
+A plain `Date` bound to a `WITH TIME ZONE` parameter is stored as its exact
+instant with zone `+00:00`, in every path (query, prepared, batch, Drizzle),
+whatever the process and session time zones. **Changed in 0.2.1:** earlier
+versions sent it as local wall-clock and let the server apply the session zone,
+which was off by the gap between the two zones. A `Date` bound to a naive
+`TIMESTAMP`/`DATE`/`TIME` uses its local wall-clock components. Details and
+limits in [Data types](docs/guide/types.md).
+
 Named zones come from a table generated from the Firebird source (637 zones,
 tzdata 2026b); offsets decode as `±HH:MM`. Connection-level option (column
 readers are cached per statement). DECFLOAT and INT128 are likewise fully

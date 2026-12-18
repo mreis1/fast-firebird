@@ -210,8 +210,15 @@ export function buildBatchFormat(inputs: SqlVarDesc[]): BatchFormat {
         break;
       case SqlType.TIMESTAMP_TZ:
       case SqlType.TIMESTAMP_TZ_EX:
+      case SqlType.TIME_TZ:
+      case SqlType.TIME_TZ_EX:
         // Internal length is sizeof(ISC_TIMESTAMP_TZ) = 12 — the struct pads
         // its trailing USHORT to the 4-byte struct alignment.
+        // TIME WITH TIME ZONE targets get the same timestamp_tz message as
+        // execute() sends: the server then takes the wall time in the value's
+        // zone and anchors it the way Firebird does. Sending blr_sql_time_tz
+        // with the instant's UTC time of day disagreed with execute() for a
+        // region zone (Europe/Paris in summer stored one hour off).
         b.byte(Blr.timestamp_tz);
         addField(12, 4);
         writers.push((w, v) => {
@@ -220,32 +227,15 @@ export function buildBatchFormat(inputs: SqlVarDesc[]): BatchFormat {
             ({ days, fractions } = encodeTimestampUtc(v.date));
             tzId = zoneToTzId(v.zone);
           } else if (v instanceof Date) {
+            // prepareParams already turns a Date into ZonedDate(+00:00);
+            // kept for direct callers.
             ({ days, fractions } = encodeTimestampUtc(v));
             tzId = TZ_ID_UTC_OFFSET;
           } else {
-            throw new FirebirdError(`${ctx}: pass a Date or ZonedDate for a TIMESTAMP WITH TIME ZONE column`);
+            const what = d.type === SqlType.TIME_TZ || d.type === SqlType.TIME_TZ_EX ? 'TIME' : 'TIMESTAMP';
+            throw new FirebirdError(`${ctx}: pass a Date or ZonedDate for a ${what} WITH TIME ZONE column`);
           }
           w.int32(days).uint32(fractions).uint32(tzId);
-        });
-        break;
-      case SqlType.TIME_TZ:
-      case SqlType.TIME_TZ_EX:
-        // sizeof(ISC_TIME_TZ) = 8 (padded), same as the timestamp case above.
-        b.byte(Blr.sql_time_tz);
-        addField(8, 4);
-        writers.push((w, v) => {
-          let date: Date, tzId: number;
-          if (v instanceof ZonedDate) {
-            date = v.date;
-            tzId = zoneToTzId(v.zone);
-          } else if (v instanceof Date) {
-            date = v;
-            tzId = TZ_ID_UTC_OFFSET;
-          } else {
-            throw new FirebirdError(`${ctx}: pass a Date or ZonedDate for a TIME WITH TIME ZONE column`);
-          }
-          const msOfDay = ((date.getTime() % 86_400_000) + 86_400_000) % 86_400_000;
-          w.uint32(msOfDay * 10).uint32(tzId);
         });
         break;
       case SqlType.BLOB:

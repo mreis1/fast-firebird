@@ -498,13 +498,37 @@ TIMESTAMP an hour off on DST-change days; years 0–99 read/written as 19xx.
 Open, in order:
 1. ~~SQL text, column names and errors ignore the connection charset~~ —
    FIXED 2026-12-18 (`connectionTextCodec`; NONE encodes literals only).
-2. `Date` bound to TIMESTAMP WITH TIME ZONE is sent as zoneless local time.
+2. ~~`Date` bound to TIMESTAMP WITH TIME ZONE is sent as zoneless local time~~ —
+   FIXED 2026-12-18: `prepareParams` turns a `Date` bound to a zoned parameter
+   into `ZonedDate(date, '+00:00')` (the instant, as executeBatch, pg, Jaybird
+   and node-firebird do). Batch TIME WITH TIME ZONE now sends timestamp_tz
+   like execute (a region-zone ZonedDate disagreed by the DST hour). Not
+   covered, documented: LEGACY bind / DataTypeCompatibility / parameters in
+   expressions (described without a zone). Follow-ups: a `sessionTimeZone`
+   option (isc_dpb_session_time_zone); Drizzle introspects TZ columns as
+   naive `timestamp()`.
 3. Feature candidates: exact numerics, query timeouts/cancel, skipping the ping
    on recently used pool connections, string/Temporal dates, auth/crypt
    negotiation, shared snapshots, optional fbclient backend. (The WONT DO on
    #13 was about native *acceleration*; a backend is a separate question.)
 4. Last: re-run benchmarks against a pinned current node-firebird and refresh
    the migration guide.
+
+Release note draft for the next release (behavior change, must carry a warning):
+
+> **Behavior change (FB4+):** a JS `Date` bound to a `TIMESTAMP/TIME WITH TIME
+> ZONE` parameter is now stored as its exact instant with zone `+00:00`, in
+> every path (query, execute, prepared statements, streams, Drizzle). Before,
+> it was sent as local wall-clock and the server applied the session time
+> zone: with the app in Europe/Paris and the session in UTC,
+> `new Date('2026-12-18T10:00:00Z')` was stored as 11:00 UTC (executeBatch
+> already stored 10:00). Rows written while the two zones differed are off by
+> that gap. When they matched, only the stored zone changes (session zone →
+> `+00:00`): visible in `EXTRACT(HOUR …)`, `cast(… as varchar)` and
+> `timeZones: 'zoned'` reads. Bind a `ZonedDate` to keep a named zone. No
+> compatibility switch. Naive TIMESTAMP/DATE/TIME, reads and FB3 are not
+> affected. Also: executeBatch now stores a region-zone `ZonedDate` into TIME
+> WITH TIME ZONE exactly as execute does.
 
 Release note: v0.2.0 was tagged before the package.json bump, so its publish
 run found "no new packages" and succeeded without publishing. npm is at 0.1.0.

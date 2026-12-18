@@ -98,3 +98,39 @@ describe.each(FB_SERVERS)('drizzle Firebird column types on FB $version', ({ por
     expect(rows.notes.getSQLType()).toBe('blob sub_type text');
   });
 });
+
+/**
+ * A timestamp() column mapped onto TIMESTAMP WITH TIME ZONE (introspection
+ * maps TZ columns that way): a Date keeps its instant even when the app's and
+ * the session's zones differ.
+ */
+describe.each(FB_SERVERS.filter((s) => s.version >= 4))('drizzle Date into TIMESTAMP WITH TIME ZONE on FB $version', ({ port, version }) => {
+  const originalTz = process.env.TZ;
+  let att: Attachment;
+  let db: FirebirdDatabase<Record<string, never>>;
+  const events = firebirdTable(`DZ_TZ_${version}`, {
+    id: integer('ID').primaryKey(),
+    at: timestamp('HAPPENED_AT'),
+  });
+
+  beforeAll(async () => {
+    process.env.TZ = 'Europe/Paris';
+    att = await freshDb(port);
+    db = drizzle(att);
+    await ddl(att, `recreate table DZ_TZ_${version} (ID integer not null primary key, HAPPENED_AT timestamp with time zone)`);
+    await att.execute(`set time zone 'UTC'`);
+  }, HOOK_TIMEOUT);
+
+  afterAll(async () => {
+    if (originalTz === undefined) delete process.env.TZ;
+    else process.env.TZ = originalTz;
+    await att?.dropDatabase();
+  });
+
+  it('insert then select round-trips the instant', async () => {
+    const at = new Date('2026-12-18T10:00:00Z');
+    await db.insert(events).values({ id: 1, at });
+    const [r] = await db.select().from(events).where(eq(events.at, at));
+    expect((r!.at as Date).toISOString()).toBe('2026-12-18T10:00:00.000Z');
+  });
+});
