@@ -7,7 +7,7 @@ import {
   type TablesRelationalConfig,
 } from 'drizzle-orm';
 import type { DrizzleConfig } from 'drizzle-orm';
-import type { Attachment } from '@fast-firebird/core';
+import type { Attachment, QueryOptions } from '@fast-firebird/core';
 import { FirebirdDialect } from './dialect.js';
 import { FirebirdSession, type FirebirdQueryResultHKT } from './session.js';
 
@@ -18,6 +18,18 @@ export class FirebirdDatabase<TSchema extends Record<string, unknown> = Record<s
 > {
   /** The underlying @fast-firebird/core Attachment. */
   $client!: Attachment;
+}
+
+/** `drizzle()` config: Drizzle's own options plus Firebird value decoding. */
+export interface FirebirdDrizzleConfig<TSchema extends Record<string, unknown> = Record<string, never>> extends DrizzleConfig<TSchema> {
+  /**
+   * How NUMERIC/DECIMAL values reach Drizzle's column mappers. Default
+   * 'string': the exact decimal (`'1234.50'`), which `numeric()` returns as is
+   * and its `mode: 'number'` / `'bigint'` convert, the way they do over
+   * node-postgres. Pass 'number' for the earlier behavior (the core driver's
+   * lossy number, stringified by `numeric()`).
+   */
+  numerics?: QueryOptions['numerics'];
 }
 
 /**
@@ -31,7 +43,7 @@ export class FirebirdDatabase<TSchema extends Record<string, unknown> = Record<s
  */
 export function drizzle<TSchema extends Record<string, unknown> = Record<string, never>>(
   client: Attachment,
-  config: DrizzleConfig<TSchema> = {},
+  config: FirebirdDrizzleConfig<TSchema> = {},
 ): FirebirdDatabase<TSchema> {
   const dialect = new FirebirdDialect({ casing: config.casing });
 
@@ -45,7 +57,7 @@ export function drizzle<TSchema extends Record<string, unknown> = Record<string,
     };
   }
 
-  const session = new FirebirdSession(client, dialect, schema);
+  const session = new FirebirdSession(client, dialect, schema, client, config.numerics ?? 'string');
   const db = new PgDatabase(dialect, session as never, schema as never) as FirebirdDatabase<TSchema>;
   db.$client = client;
   return db;

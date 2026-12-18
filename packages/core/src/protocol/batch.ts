@@ -24,6 +24,7 @@ import {
 import { XdrWriter } from './xdr.js';
 import { encodeTimestamp, encodeTimestampUtc } from '../types/datetime.js';
 import { ZonedDate, zoneToTzId } from '../types/zoned-date.js';
+import { TIME_TZ_BASE_DAYS, WallTimeVal, ZonedTimeVal, parseDateTimeString, wallToUtcFixedOffset } from '../types/date-modes.js';
 import { FirebirdError, FirebirdProtocolError } from '../api/errors.js';
 import type { SqlVarDesc } from './info.js';
 import type { WireConnection } from './wire.js';
@@ -112,6 +113,62 @@ function asNumber(v: NonNullable<ParamValue>, ctx: string): number {
   throw new FirebirdError(`${ctx}: cannot bind a ${typeof v} to a floating-point column`);
 }
 
+/**
+ * A DATE/TIME/TIMESTAMP batch field (sent as blr_timestamp; the server
+ * truncates to the column type): a Date (local wall-clock), an exact
+ * WallTimeVal (Temporal Plain*), or one of the driver's string forms.
+ */
+function naiveBatchValue(v: NonNullable<ParamValue>, type: number, ctx: string): { days: number; fractions: number } {
+  if (v instanceof Date) return encodeTimestamp(v);
+  let kind: 'date' | 'time' | 'timestamp';
+  let days: number;
+  let fractions: number;
+  if (v instanceof WallTimeVal) {
+    ({ kind, days, fractions } = v);
+  } else if (typeof v === 'string') {
+    const p = parseDateTimeString(v);
+    if (!p || p.zone !== null) {
+      throw new FirebirdError(
+        `${ctx}: cannot read '${v}' as a date/time — a batch needs 'YYYY-MM-DD', 'HH:MM:SS[.ffff]' or 'YYYY-MM-DD HH:MM:SS[.ffff]' (no zone)`,
+      );
+    }
+    kind = p.days === null ? 'time' : p.fractions === null ? 'date' : 'timestamp';
+    days = p.days ?? 0;
+    fractions = p.fractions ?? 0;
+  } else {
+    throw new FirebirdError(`${ctx}: pass a Date, a date/time string or a Temporal value for a DATE/TIME/TIMESTAMP column in a batch`);
+  }
+  if (kind === 'time' && type !== SqlType.TYPE_TIME) {
+    throw new FirebirdError(`${ctx}: a time of day alone cannot fill a ${type === SqlType.TYPE_DATE ? 'DATE' : 'TIMESTAMP'} column`);
+  }
+  if (kind === 'date' && type === SqlType.TYPE_TIME) {
+    throw new FirebirdError(`${ctx}: a date alone cannot fill a TIME column`);
+  }
+  return { days, fractions };
+}
+
+/**
+ * A WITH TIME ZONE batch field from a string: the wall time must carry a
+ * fixed offset ('… +02:00' or 'Z'). Region zones need the server's DST
+ * rules, which only the normal execute path (server-side parsing) applies.
+ */
+function zonedBatchString(v: string, timeOnly: boolean, ctx: string): { days: number; fractions: number; tzId: number } {
+  const p = parseDateTimeString(v);
+  if (!p || p.fractions === null || (p.days === null && !timeOnly)) {
+    throw new FirebirdError(`${ctx}: cannot read '${v}' as a ${timeOnly ? 'TIME' : 'TIMESTAMP'} WITH TIME ZONE value`);
+  }
+  if (p.zone === null) {
+    throw new FirebirdError(`${ctx}: '${v}' has no zone; a batch needs an explicit offset (for example '… +00:00')`);
+  }
+  const utc = wallToUtcFixedOffset(p.days ?? TIME_TZ_BASE_DAYS, p.fractions, p.zone);
+  if (!utc) {
+    throw new FirebirdError(
+      `${ctx}: '${v}' names a region zone; a batch cannot resolve it — bind a ZonedDate/Temporal value, use an offset, or use execute()`,
+    );
+  }
+  return { ...utc, tzId: zoneToTzId(p.zone) };
+}
+
 /** Build the fixed batch message format from the described input parameters. */
 export function buildBatchFormat(inputs: SqlVarDesc[]): BatchFormat {
   const b = new BlrBuilder();
@@ -145,7 +202,9 @@ export function buildBatchFormat(inputs: SqlVarDesc[]): BatchFormat {
           else if (Buffer.isBuffer(v)) bytes = v;
           else if (typeof v === 'number' || typeof v === 'bigint') bytes = Buffer.from(String(v), 'latin1');
           else if (typeof v === 'boolean') bytes = Buffer.from(v ? 'true' : 'false', 'latin1');
-          else if (v instanceof Date) throw new FirebirdError(`${ctx}: cannot bind a Date to a text column in a batch`);
+          else if (v instanceof Date || v instanceof WallTimeVal || v instanceof ZonedTimeVal) {
+            throw new FirebirdError(`${ctx}: cannot bind a date/time value to a text column in a batch`);
+          }
           else throw new FirebirdError(`${ctx}: unsupported value for a text column`);
           if (bytes.length > cap) {
             throw new FirebirdError(`${ctx}: encoded value is ${bytes.length} bytes, column allows ${cap}`);
@@ -203,8 +262,7 @@ export function buildBatchFormat(inputs: SqlVarDesc[]): BatchFormat {
         b.byte(Blr.timestamp);
         addField(8, 4);
         writers.push((w, v) => {
-          if (!(v instanceof Date)) throw new FirebirdError(`${ctx}: pass a Date for a DATE/TIME/TIMESTAMP column in a batch`);
-          const { days, fractions } = encodeTimestamp(v);
+          const { days, fractions } = naiveBatchValue(v, d.type, ctx);
           w.int32(days).uint32(fractions);
         });
         break;
@@ -231,9 +289,13 @@ export function buildBatchFormat(inputs: SqlVarDesc[]): BatchFormat {
             // kept for direct callers.
             ({ days, fractions } = encodeTimestampUtc(v));
             tzId = TZ_ID_UTC_OFFSET;
+          } else if (v instanceof ZonedTimeVal) {
+            ({ days, fractions, tzId } = v);
+          } else if (typeof v === 'string') {
+            ({ days, fractions, tzId } = zonedBatchString(v, d.type === SqlType.TIME_TZ || d.type === SqlType.TIME_TZ_EX, ctx));
           } else {
             const what = d.type === SqlType.TIME_TZ || d.type === SqlType.TIME_TZ_EX ? 'TIME' : 'TIMESTAMP';
-            throw new FirebirdError(`${ctx}: pass a Date or ZonedDate for a ${what} WITH TIME ZONE column`);
+            throw new FirebirdError(`${ctx}: pass a Date, ZonedDate, Temporal value or zoned string for a ${what} WITH TIME ZONE column`);
           }
           w.int32(days).uint32(fractions).uint32(tzId);
         });

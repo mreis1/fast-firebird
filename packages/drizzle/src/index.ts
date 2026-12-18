@@ -1,4 +1,4 @@
-export { drizzle, FirebirdDatabase } from './driver.js';
+export { drizzle, FirebirdDatabase, type FirebirdDrizzleConfig } from './driver.js';
 export { FirebirdDialect } from './dialect.js';
 export { FirebirdSession, FirebirdTransaction, FirebirdPreparedQuery } from './session.js';
 

@@ -487,6 +487,39 @@ Blob transfer is round-trip-bound, so the driver attacks round trips:
   read paths — eager, lazy, streams, read-ahead — consult the inline cache
   first.
 
+## Exact NUMERIC/DECIMAL (`numerics`, `int64As`)
+
+Scaled `NUMERIC`/`DECIMAL` columns decode to `number` by default (lossy beyond
+2^53). Ask for the exact decimal instead, per connection or per query:
+
+```ts
+const db = await connect({ …, numerics: 'string' });   // 'number' (default) | 'safe' | 'string'
+await db.query('select price from items');              // [{ PRICE: '12345678901234567.89' }]
+await db.query(sql, [], { numerics: 'safe' });           // number when exact, else string
+```
+
+`'string'` matches the server's own `cast(… as varchar)` text (`'123.4500'`,
+`'-0.05'`), for SMALLINT/INTEGER/BIGINT/INT128 storage alike. Scale-0 `BIGINT`
+follows `int64As`: `'auto'` (default, `number` when safe, else `bigint`),
+`'bigint'` or `'number'`. The Drizzle adapter uses exact strings for
+`numeric()`. Details in [Data types](docs/guide/types.md).
+
+## Dates as exact strings or Temporal values (`dates`)
+
+A JS `Date` holds milliseconds and cannot show a wall time that a DST change
+skips. `dates: 'string'` returns the server's own text at full 1/10000 s
+precision; `dates: 'temporal'` returns `Temporal.PlainDate` / `PlainTime` /
+`PlainDateTime` / `ZonedDateTime` (needs `globalThis.Temporal`; no polyfill is
+bundled). Both bind back exactly, per connection or per query:
+
+```ts
+const db = await connect({ …, dates: 'string' });   // 'date' (default) | 'string' | 'temporal'
+await db.query('select ts, tsz from log');
+// [{ TS: '2026-03-29 01:30:00.1234', TSZ: '2026-07-01 10:00:00.1234 Europe/Lisbon' }]
+```
+
+Details, formats and batch rules in [Data types](docs/guide/types.md).
+
 ## Zone-preserving time zone types (FB4+)
 
 By default, `TIMESTAMP/TIME WITH TIME ZONE` columns decode to JS `Date` — the

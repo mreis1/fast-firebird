@@ -20,7 +20,10 @@
 2. **Driver adapter**: session/transaction wrappers over `@fast-firebird/core`
    (pattern: study drizzle-orm/node-postgres session, dialect, migrator layout).
 3. **Type mapping**: int/bigint(int64→bigint), varchar/char, blob sub_type 1→text,
-   blob binary→Buffer, numeric/decimal (scale) → string|number config, boolean (FB3+),
+   blob binary→Buffer, numeric/decimal (scale) → exact string (DM-10: the session
+   runs column-mapped queries with core `numerics: 'string'`; `drizzle(client,
+   { numerics: 'number' })` opts out; raw `db.execute` keeps the connection's
+   setting), boolean (FB3+),
    date/time/timestamp (+TZ FB4), decfloat/int128 (FB4) → string/bigint.
 4. **Migrations**: drizzle-kit has no Firebird support; provide our own migrator
    table + SQL generation initially (drizzle migrate folder format), document limits.

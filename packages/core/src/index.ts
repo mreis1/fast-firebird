@@ -32,7 +32,9 @@ export type { QueryResult, Row, QueryOptions, ColumnInfo } from './api/session.j
 export { Blob, prefetchBlobs } from './api/blob.js';
 export { ZonedDate } from './types/zoned-date.js';
 export { DEFAULT_LOCK_TIMEOUT_SECONDS, type TransactionOptions, type IsolationLevel } from './protocol/transaction.js';
-export type { ParamValue } from './protocol/msgcodec.js';
+export type { ParamValue, TemporalValue } from './protocol/msgcodec.js';
+export type { NumericsMode } from './types/numeric.js';
+export type { DatesMode } from './types/date-modes.js';
 export {
   rewriteNamedParams,
   FirebirdParamError,

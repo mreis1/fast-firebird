@@ -31,7 +31,9 @@ const rows = await db.select().from(users).where(eq(users.id, 1)).limit(10);
   timestamps, `DECFLOAT`, `INT128`. `timestamp(name, { withTimezone: true })`
   and `time(name, { withTimezone: true })` declare the FB4+ `WITH TIME ZONE`
   types (read as `Date`; add `mode: 'zoned'` for `ZonedDate`, with the
-  connection option `timeZones: 'zoned'`).
+  connection option `timeZones: 'zoned'`). `numeric()`/`decimal()` return exact
+  decimal strings (`'1234.50'`), as over node-postgres; pass
+  `drizzle(client, { numerics: 'number' })` for the earlier lossy values.
 - **Transactions** — `db.transaction()`, with nested transactions mapped to
   Firebird savepoints.
 - **Migrations** — a plain-SQL migrator (`migrate(db, { migrationsFolder })`):
