@@ -1,6 +1,15 @@
 import { DEFAULT_FETCH_SIZE, FreeStatement, Op, SqlInfo, StmtType } from './constants.js';
 import { DESCRIBE_INFO_ITEMS, parseDescribe, parseRecordCounts, type RecordCounts, type StatementDescription } from './info.js';
-import { buildOutputBlr, encodeParams, makeColumnReader, readRow, type ColumnReader, type ParamValue } from './msgcodec.js';
+import {
+  DEFAULT_VALUE_MODES,
+  buildOutputBlr,
+  encodeParams,
+  makeColumnReader,
+  readRow,
+  type ColumnReader,
+  type ParamValue,
+  type ValueModes,
+} from './msgcodec.js';
 import { estimateRowWidth } from './fetch-plan.js';
 import { XdrWriter } from './xdr.js';
 import { FirebirdProtocolError } from '../api/errors.js';
@@ -16,6 +25,11 @@ export interface PreparedStatementInfo {
   columnReaders: ColumnReader[];
   /** Estimated wire bytes per output row (drives adaptive fetch sizing). */
   rowWidth: number;
+  /**
+   * Reader sets for per-query value-mode overrides (`numerics`, …), built
+   * on first use and kept with the statement. Keyed by the modes.
+   */
+  altReaders?: Map<string, ColumnReader[]>;
 }
 
 /**
@@ -28,8 +42,7 @@ export async function allocateAndPrepare(
   dbHandle: number,
   txHandle: number,
   sql: string,
-  int64As: 'auto' | 'bigint' | 'number' = 'auto',
-  tzMode: 'instant' | 'zoned' = 'instant',
+  modes: ValueModes = DEFAULT_VALUE_MODES,
 ): Promise<PreparedStatementInfo> {
   wire.writer.int32(Op.allocate_statement).int32(dbHandle);
   wire.writer
@@ -51,7 +64,7 @@ export async function allocateAndPrepare(
   const description = parseDescribe(prepResp.data, wire.text.decode);
 
   // Text codecs are attached by the caller once column metadata is known.
-  const columnReaders = description.outputs.map((d) => makeColumnReader(d, null, int64As, tzMode));
+  const columnReaders = description.outputs.map((d) => makeColumnReader(d, null, modes));
   const outputBlr = description.outputs.length > 0 ? buildOutputBlr(description.outputs) : Buffer.alloc(0);
   const rowWidth = estimateRowWidth(description.outputs);
   return { handle, description, outputBlr, columnReaders, rowWidth };
@@ -70,6 +83,8 @@ export interface ExecutePiggyback {
   fetchSize?: number;
   /** Also request record counts (op_info_sql) in the same flush. */
   recordCounts?: boolean;
+  /** Column readers for the singleton row (default: the statement's own). */
+  readers?: ColumnReader[];
 }
 
 export interface ExecuteResult {
@@ -132,7 +147,7 @@ export async function executeStatement(
       const op = await wire.readOp();
       if (op === Op.sql_response) {
         const count = await wire.readInt32();
-        if (count > 0) procRow = await readRow(wire, stmt.columnReaders);
+        if (count > 0) procRow = await readRow(wire, piggyback.readers ?? stmt.columnReaders);
         await wire.readResponse();
       } else if (op === Op.response) {
         await wire.parseResponseBody();
@@ -164,7 +179,11 @@ export function writeFetchRequest(wire: WireConnection, stmt: PreparedStatementI
 }
 
 /** Consume one fetch-response stream (rows until the batch terminator). */
-export async function readFetchBatch(wire: WireConnection, stmt: PreparedStatementInfo): Promise<FetchBatch> {
+export async function readFetchBatch(
+  wire: WireConnection,
+  stmt: PreparedStatementInfo,
+  readers: ColumnReader[] = stmt.columnReaders,
+): Promise<FetchBatch> {
   const rows: unknown[][] = [];
   for (;;) {
     const op = await wire.readOp();
@@ -173,7 +192,7 @@ export async function readFetchBatch(wire: WireConnection, stmt: PreparedStateme
       const count = await wire.readInt32();
       if (status === 100) return { rows, eof: true }; // end of cursor
       if (count === 0) return { rows, eof: false }; // batch done, more later
-      rows.push(await readRow(wire, stmt.columnReaders));
+      rows.push(await readRow(wire, readers));
       continue;
     }
     if (op === Op.response) {
@@ -189,10 +208,11 @@ export async function fetchRows(
   wire: WireConnection,
   stmt: PreparedStatementInfo,
   fetchSize = DEFAULT_FETCH_SIZE,
+  readers: ColumnReader[] = stmt.columnReaders,
 ): Promise<FetchBatch> {
   writeFetchRequest(wire, stmt, fetchSize);
   wire.flush();
-  return readFetchBatch(wire, stmt);
+  return readFetchBatch(wire, stmt, readers);
 }
 
 /** Write an op_info_sql(records) request without flushing (for piggybacking). */

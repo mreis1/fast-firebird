@@ -10,7 +10,8 @@ import {
 } from '../protocol/statement.js';
 import { nextFetchCount } from '../protocol/fetch-plan.js';
 import { readBlobs, writeBlob, writeBlobStream } from '../protocol/blob.js';
-import { BlobRef, DecFloatVal, makeColumnReader, type ParamValue } from '../protocol/msgcodec.js';
+import { BlobRef, DecFloatVal, makeColumnReader, type ColumnReader, type ParamValue, type ValueModes } from '../protocol/msgcodec.js';
+import type { NumericsMode } from '../types/numeric.js';
 import { encodeDecFloat } from '../types/decfloat.js';
 import { ZonedDate } from '../types/zoned-date.js';
 import { resolveTextCodec, type TextCodec, type TextCodecOptions } from '../charset/decoder.js';
@@ -23,7 +24,7 @@ import { FirebirdError } from './errors.js';
 import { normalizeParams, type QueryParams } from './named-params.js';
 import type { SqlVarDesc } from '../protocol/info.js';
 import type { WireConnection } from '../protocol/wire.js';
-import { resolveReadAhead, type BlobMode, type BlobReadAheadOption, type BlobsOption, type ResolvedOptions, type ResolvedReadAhead } from './options.js';
+import { oneOf, resolveReadAhead, type BlobMode, type BlobReadAheadOption, type BlobsOption, type ResolvedOptions, type ResolvedReadAhead } from './options.js';
 
 export type Row = Record<string, unknown>;
 
@@ -97,6 +98,11 @@ export interface QueryOptions {
    * names are double-quoted (dialect 3). Top-level UNION is not supported.
    */
   expandStar?: boolean;
+  /**
+   * Scaled NUMERIC/DECIMAL decoding for THIS statement, overriding the
+   * connection-level `numerics` ('number' | 'safe' | 'string').
+   */
+  numerics?: NumericsMode;
 }
 
 /** A network-op serializer (Attachment.withLock). */
@@ -360,17 +366,41 @@ class RowMapper {
   }
 }
 
+/** The connection's value modes (column readers are built with these). */
+function connectionModes(opts: ResolvedOptions): ValueModes {
+  return { int64As: opts.int64As, numerics: opts.numerics, timeZones: opts.timeZones };
+}
+
 /** Prepare a statement and attach its per-column text codecs. */
 export async function prepareInfo(ctx: SessionContext, txHandle: number, sql: string): Promise<PreparedStatementInfo> {
-  const info = await allocateAndPrepare(ctx.wire, ctx.dbHandle, txHandle, sql, 'auto', ctx.opts.timeZones);
+  const info = await allocateAndPrepare(ctx.wire, ctx.dbHandle, txHandle, sql, connectionModes(ctx.opts));
   const outputs = info.description.outputs;
   for (let i = 0; i < outputs.length; i++) {
     const d = outputs[i]!;
     if (isTextType(d.type)) {
-      info.columnReaders[i] = makeColumnReader(d, codecForDesc(d, ctx.opts, 'text'), 'auto', ctx.opts.timeZones);
+      info.columnReaders[i] = makeColumnReader(d, codecForDesc(d, ctx.opts, 'text'));
     }
   }
   return info;
+}
+
+/**
+ * Column readers for one run: the statement's own unless the query
+ * overrides a value mode, in which case a second reader set is built once
+ * and kept with the statement (text readers are mode-independent and shared).
+ */
+function readersFor(ctx: SessionContext, info: PreparedStatementInfo, run: RunContext): ColumnReader[] {
+  const q = run.query;
+  if (q.numerics === undefined || q.numerics === ctx.opts.numerics) return info.columnReaders;
+  const modes: ValueModes = { ...connectionModes(ctx.opts), numerics: oneOf('numerics', q.numerics, ['number', 'safe', 'string'], 'number') };
+  const key = `${modes.numerics}`;
+  let readers = info.altReaders?.get(key);
+  if (!readers) {
+    const outputs = info.description.outputs;
+    readers = outputs.map((d, i) => (isTextType(d.type) ? info.columnReaders[i]! : makeColumnReader(d, null, modes)));
+    (info.altReaders ??= new Map()).set(key, readers);
+  }
+  return readers;
 }
 
 /**
@@ -391,6 +421,7 @@ export async function executePrepared(
 ): Promise<QueryResult> {
   const { wire, opts } = ctx;
   const mapper = new RowMapper(ctx, txHandle, info.description.outputs, run);
+  const readers = readersFor(ctx, info, run);
   const { prepared, encodeText } = await prepareParams(ctx, txHandle, info, params);
 
   const stmtType = info.description.stmtType;
@@ -402,16 +433,17 @@ export async function executePrepared(
   const exec = await executeStatement(wire, info, txHandle, prepared, encodeText, {
     fetchSize: isSelect ? fetchCount : undefined,
     recordCounts: wantsRecordCounts(stmtType),
+    readers,
   });
 
   // 1. Drain the piggybacked fetch stream (and any follow-up batches).
   const rows: unknown[][] = [];
   if (exec.pendingFetch) {
-    let batch = await readFetchBatch(wire, info);
+    let batch = await readFetchBatch(wire, info, readers);
     rows.push(...batch.rows);
     while (!batch.eof) {
       fetchCount = nextFetchCount(info.rowWidth, maxRows, fetchCount);
-      batch = await fetchRows(wire, info, fetchCount);
+      batch = await fetchRows(wire, info, fetchCount, readers);
       rows.push(...batch.rows);
     }
   } else if (exec.procRow) {
@@ -622,6 +654,7 @@ export async function* streamRows(
   const cached = ctx.cache?.get(sql);
   let info: PreparedStatementInfo | null = cached ?? null;
   let mapper: RowMapper | null = null;
+  let readers: ColumnReader[] | null = null;
   let cursorOpen = false;
   let failed = false;
   // Lazy-blob read-ahead (query option overrides the connection default).
@@ -648,17 +681,19 @@ export async function* streamRows(
     const first = await lock(async () => {
       if (!info) info = await prepareInfo(ctx, txHandle, sql);
       mapper = new RowMapper(ctx, txHandle, info.description.outputs, run);
+      readers = readersFor(ctx, info, run);
       const { prepared, encodeText } = await prepareParams(ctx, txHandle, info, params);
       const isSelect = isSelectType(info.description.stmtType);
       const fc = isSelect ? nextFetchCount(info.rowWidth, fetchCeiling(run, ctx.opts), 0) : 0;
       const exec = await executeStatement(ctx.wire, info, txHandle, prepared, encodeText, {
         fetchSize: isSelect ? fc : undefined,
         recordCounts: false,
+        readers,
       });
       let batch;
       if (exec.pendingFetch) {
         cursorOpen = true;
-        batch = await readFetchBatch(ctx.wire, info);
+        batch = await readFetchBatch(ctx.wire, info, readers);
       } else {
         batch = { rows: exec.procRow ? [exec.procRow] : [], eof: true };
       }
@@ -694,7 +729,7 @@ export async function* streamRows(
     while (!eof) {
       const b = await lock(async () => {
         fc = nextFetchCount(info!.rowWidth, fetchCeiling(run, ctx.opts), fc);
-        const batch = await fetchRows(ctx.wire, info!, fc);
+        const batch = await fetchRows(ctx.wire, info!, fc, readers!);
         await mapper!.materialize(batch.rows);
         return batch;
       });

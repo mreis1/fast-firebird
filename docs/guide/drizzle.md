@@ -38,6 +38,22 @@ builder with a Firebird dialect (parameter binding, `FIRST/SKIP` pagination,
 introspection maps such columns to `timestamp()`, so a schema generated from it
 creates a naive column. 88 integration tests against FB 3/4/5/6.
 
+## NUMERIC and DECIMAL
+
+`numeric()` and `decimal()` return the **exact decimal string**, every scale
+digit kept (`'1234.50'`, `'-12345678901234567.89'`), as they do over
+node-postgres. Their `mode: 'number'` and `mode: 'bigint'` convert from that
+string. `sum()`/`avg()` over a NUMERIC column come back exact too. The adapter
+runs its column-mapped queries with the core option
+[`numerics: 'string'`](./types#numeric-decimal-exact-strings-on-request);
+`db.execute(sql…)` returns raw rows and keeps the connection's own setting.
+
+::: warning Changed behavior
+Before this option, `numeric()` returned `String()` of the core driver's lossy
+`number`: `'1234.5'` instead of `'1234.50'`, and a rounded value beyond 2^53.
+To keep the old values, pass `drizzle(client, { numerics: 'number' })`.
+:::
+
 ## Relational queries
 
 Flat `db.query.users.findMany()`/`findFirst()`

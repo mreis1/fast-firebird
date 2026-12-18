@@ -6,6 +6,7 @@ import type { TextCodec } from '../charset/decoder.js';
 import { decodeLocalDate, decodeTimeMs, decodeTimestamp, encodeTimestamp, encodeTimestampUtc, encodeDateOnly, timeMsToFractions } from '../types/datetime.js';
 import { ZonedDate, tzIdToZone, zoneToTzId } from '../types/zoned-date.js';
 import { decodeDecFloat } from '../types/decfloat.js';
+import { scaledBigInt, scaledNumber, type NumericsMode } from '../types/numeric.js';
 import { FirebirdError } from '../api/errors.js';
 
 /** Marker for a blob id decoded from a row; materialized after the fetch. */
@@ -34,15 +35,30 @@ export interface Int64Mode {
   int64As: 'auto' | 'bigint' | 'number';
 }
 
-function applyScale(v: bigint, scale: number, mode: Int64Mode['int64As']): unknown {
-  if (scale < 0) {
-    // Scaled NUMERIC/DECIMAL → number (documented: lossy beyond 2^53).
-    return Number(v) / 10 ** -scale;
-  }
-  if (scale > 0) return Number(v) * 10 ** scale;
+/**
+ * How non-text column values are represented in JS. Resolved once per
+ * statement (column readers are built at prepare time): the per-cell path
+ * never branches on it.
+ */
+export interface ValueModes {
+  /** Scale-0 BIGINT: 'auto' (number when safe, else bigint), 'bigint', 'number'. */
+  int64As: Int64Mode['int64As'];
+  /** Scaled NUMERIC/DECIMAL: 'number' (lossy), 'safe', 'string' (exact). */
+  numerics: NumericsMode;
+  /** WITH TIME ZONE columns: 'instant' (Date) or 'zoned' (ZonedDate). */
+  timeZones: 'instant' | 'zoned';
+}
+
+export const DEFAULT_VALUE_MODES: ValueModes = { int64As: 'auto', numerics: 'number', timeZones: 'instant' };
+
+const MIN_SAFE_BIG = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+
+/** Scale-0 BIGINT per `int64As`. */
+function int64Value(v: bigint, mode: Int64Mode['int64As']): number | bigint {
   if (mode === 'bigint') return v;
   if (mode === 'number') return Number(v);
-  return v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v;
+  return v >= MIN_SAFE_BIG && v <= MAX_SAFE_BIG ? Number(v) : v;
 }
 
 async function readPadded(wire: WireConnection, len: number): Promise<Buffer> {
@@ -55,10 +71,11 @@ async function readPadded(wire: WireConnection, len: number): Promise<Buffer> {
 export function makeColumnReader(
   desc: SqlVarDesc,
   textCodec: TextCodec | null,
-  int64As: Int64Mode['int64As'],
-  tzMode: 'instant' | 'zoned' = 'instant',
+  modes: ValueModes = DEFAULT_VALUE_MODES,
 ): ColumnReader {
   const scale = desc.scale;
+  const { int64As, numerics } = modes;
+  const tzMode = modes.timeZones;
   switch (desc.type) {
     case SqlType.TEXT: {
       const len = desc.length;
@@ -79,15 +96,20 @@ export function makeColumnReader(
       return async (w) => Buffer.from(await w.readOpaque());
     case SqlType.SHORT:
     case SqlType.LONG:
-      return async (w) => applyScale(BigInt(await w.readInt32()), scale, scale === 0 ? 'number' : int64As);
+      if (scale === 0) return async (w) => w.readInt32();
+      return async (w) => scaledNumber(await w.readInt32(), scale, numerics);
     case SqlType.INT64:
-      return async (w) => applyScale((await w.transport.read(8)).readBigInt64BE(0), scale, int64As);
-    case SqlType.INT128:
-      return async (w) => {
+      if (scale === 0) return async (w) => int64Value((await w.transport.read(8)).readBigInt64BE(0), int64As);
+      return async (w) => scaledBigInt((await w.transport.read(8)).readBigInt64BE(0), scale, numerics);
+    case SqlType.INT128: {
+      // Scale 0 is always bigint (int64As covers BIGINT only).
+      const read128 = async (w: WireConnection): Promise<bigint> => {
         const b = await w.transport.read(16);
-        const v = (b.readBigInt64BE(0) << 64n) | b.readBigUInt64BE(8);
-        return applyScale(v, scale, 'bigint');
+        return (b.readBigInt64BE(0) << 64n) | b.readBigUInt64BE(8);
       };
+      if (scale === 0) return read128;
+      return async (w) => scaledBigInt(await read128(w), scale, numerics);
+    }
     case SqlType.FLOAT:
       return async (w) => (await w.transport.read(4)).readFloatBE(0);
     case SqlType.DOUBLE:

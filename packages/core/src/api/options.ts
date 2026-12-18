@@ -2,6 +2,8 @@ import type { FirebirdTranscodeAdapter } from '../charset/decoder.js';
 import type { CharsetPage } from '../charset/pages.js';
 import type { TransactionOptions } from '../protocol/transaction.js';
 import { WireCryptLevel } from '../protocol/constants.js';
+import type { NumericsMode } from '../types/numeric.js';
+import { FirebirdError } from './errors.js';
 
 export type WireCryptOption = 'enabled' | 'disabled' | 'required';
 
@@ -183,6 +185,30 @@ export interface FirebirdConnectionOptions {
    */
   timeZones?: 'instant' | 'zoned';
 
+  /**
+   * How scale-0 `BIGINT` columns decode:
+   * - 'auto' (default): `number` when within ±(2^53 − 1), else `bigint`.
+   * - 'bigint': always `bigint`.
+   * - 'number': always `number` (lossy beyond 2^53).
+   * SMALLINT/INTEGER are always `number`, INT128 always `bigint`; scaled
+   * NUMERIC/DECIMAL follow `numerics` instead.
+   */
+  int64As?: 'auto' | 'bigint' | 'number';
+
+  /**
+   * How scaled `NUMERIC`/`DECIMAL` columns decode (any storage: SMALLINT,
+   * INTEGER, BIGINT, INT128):
+   * - 'number' (default): JS `number` — lossy beyond 2^53 and subject to
+   *   binary rounding.
+   * - 'string': the exact decimal with every scale digit, as the server's
+   *   own `cast(… as varchar)` prints it: `'12345678901234567.89'`,
+   *   `'123.4500'`, `'-0.05'`.
+   * - 'safe': `number` when it prints back as exactly the stored decimal,
+   *   else the exact string.
+   * Overridable per query (`QueryOptions.numerics`).
+   */
+  numerics?: NumericsMode;
+
   charsetNoneEncoding?: string;
   transcodeAdapter?: FirebirdTranscodeAdapter;
   charsetOverrides?: Record<string, string>;
@@ -247,6 +273,8 @@ export interface ResolvedOptions {
   autoUpgradeReadOnly: boolean;
   defaultTransaction: TransactionOptions;
   timeZones: 'instant' | 'zoned';
+  int64As: 'auto' | 'bigint' | 'number';
+  numerics: NumericsMode;
   blobWriteChunkSize: number;
   blobReadChunkSize: number;
   fetchSize: number;
@@ -263,6 +291,17 @@ const WIRE_CRYPT_MAP: Record<WireCryptOption, WireCryptLevel> = {
   enabled: WireCryptLevel.enabled,
   required: WireCryptLevel.required,
 };
+
+const NUMERICS_MODES = ['number', 'safe', 'string'] as const;
+
+/** Validate an enumerated option (undefined → default). @internal */
+export function oneOf<T extends string>(name: string, value: T | undefined, allowed: readonly T[], fallback: T): T {
+  if (value === undefined || value === null) return fallback;
+  if (!allowed.includes(value)) {
+    throw new FirebirdError(`Invalid ${name} option '${String(value)}' (expected ${allowed.map((a) => `'${a}'`).join(', ')})`);
+  }
+  return value;
+}
 
 /** Normalizes user options (incl. legacy aliases) into internal options. */
 export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAliases): ResolvedOptions {
@@ -291,7 +330,9 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     maxBlobCacheSize: Math.max(0, raw.maxBlobCacheSize ?? 10 * 1024 * 1024),
     autoUpgradeReadOnly: raw.autoUpgradeReadOnly ?? false,
     defaultTransaction: raw.defaultTransaction ?? {},
-    timeZones: raw.timeZones ?? 'instant',
+    timeZones: oneOf('timeZones', raw.timeZones, ['instant', 'zoned'] as const, 'instant'),
+    int64As: oneOf('int64As', raw.int64As, ['auto', 'bigint', 'number'] as const, 'auto'),
+    numerics: oneOf('numerics', raw.numerics, NUMERICS_MODES, 'number'),
     // Wire maximum by default — blob throughput is round-trip-bound.
     blobWriteChunkSize: clamp(raw.blobWriteChunkSize ?? raw.blobChunkSize ?? 65_535, 1, 65_535),
     blobReadChunkSize: clamp(raw.blobReadChunkSize ?? 65_535, 1, 65_535),

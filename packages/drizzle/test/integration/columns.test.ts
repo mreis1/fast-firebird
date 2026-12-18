@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, sql, sum } from 'drizzle-orm';
 import type { Attachment } from '@fast-firebird/core';
 import {
   drizzle,
   firebirdTable,
   integer,
   numeric,
+  decimal,
   doublePrecision,
   bigint,
   timestamp,
@@ -77,7 +78,7 @@ describe.each(FB_SERVERS)('drizzle Firebird column types on FB $version', ({ por
 
     const [r] = await db.select().from(rows).where(eq(rows.id, 1));
     expect(r).toBeDefined();
-    expect(Number(r!.price)).toBe(1234.56);
+    expect(r!.price).toBe('1234.56'); // exact decimal string, as over node-postgres
     expect(r!.ratio).toBe(0.5);
     expect(r!.big).toBe(9007199254740993n);
     expect((r!.born as Date).getFullYear()).toBe(1985);
@@ -88,6 +89,36 @@ describe.each(FB_SERVERS)('drizzle Firebird column types on FB $version', ({ por
     expect(Buffer.isBuffer(r!.payload)).toBe(true);
     expect(Buffer.compare(r!.payload as Buffer, payload)).toBe(0);
     expect(r!.notes).toBe(notes);
+  });
+
+  it('numeric()/decimal() return exact decimals; mode number/bigint convert from them', async () => {
+    const money = firebirdTable(`DZ_MONEY_${version}`, {
+      id: integer('ID').primaryKey(),
+      big: numeric('BIG', { precision: 18, scale: 2 }),
+      dec: decimal('AMOUNT', { precision: 18, scale: 4 }),
+      asNum: numeric('AS_NUM', { precision: 9, scale: 2, mode: 'number' }),
+      whole: numeric('WHOLE', { precision: 18, scale: 0, mode: 'bigint' }),
+    });
+    await ddl(
+      att,
+      `recreate table DZ_MONEY_${version} (ID integer not null primary key, BIG numeric(18,2), AMOUNT decimal(18,4), AS_NUM numeric(9,2), WHOLE numeric(18,0))`,
+    );
+    await db.insert(money).values({ id: 1, big: '-12345678901234567.89', dec: '0.0500', asNum: 10.5, whole: 9007199254740993n });
+    const [r] = await db.select().from(money).where(eq(money.id, 1));
+    expect(r).toEqual({ id: 1, big: '-12345678901234567.89', dec: '0.0500', asNum: 10.5, whole: 9007199254740993n });
+
+    // Aggregates over NUMERIC come back exact too (sum() is typed string).
+    const [s] = await db.select({ total: sum(money.big) }).from(money);
+    expect(s!.total).toBe('-12345678901234567.89');
+
+    // Raw db.execute keeps the connection's own decoding (number by default).
+    const raw = await db.execute(sql`select BIG from DZ_MONEY_${sql.raw(String(version))}`);
+    expect(typeof (raw.rows[0] as { BIG: unknown }).BIG).toBe('number');
+
+    // Opt-out: the earlier behavior (core number, stringified by numeric()).
+    const legacy = drizzle(att, { numerics: 'number' });
+    const [l] = await legacy.select({ big: money.big }).from(money);
+    expect(l!.big).toBe(String(-12345678901234567.89));
   });
 
   it('reports the correct Firebird SQL types', () => {

@@ -28,7 +28,9 @@ const rows = await db.select().from(users).where(eq(users.id, 1)).limit(10);
 - **Query builder** — select/insert/update/delete, joins, `RETURNING`,
   `limit`/`offset` translated to Firebird's `FIRST`/`SKIP`, multi-row inserts.
 - **All Firebird column types** — including blobs (`blob`/`blobText`),
-  timestamps, `DECFLOAT`, `INT128`.
+  timestamps, `DECFLOAT`, `INT128`. `numeric()`/`decimal()` return exact
+  decimal strings (`'1234.50'`), as over node-postgres; pass
+  `drizzle(client, { numerics: 'number' })` for the earlier lossy values.
 - **Transactions** — `db.transaction()`, with nested transactions mapped to
   Firebird savepoints.
 - **Migrations** — a plain-SQL migrator (`migrate(db, { migrationsFolder })`):

@@ -8,7 +8,7 @@ Firebird 4 additions that trip up older drivers.
 | `SMALLINT`, `INTEGER` | `number` | `number`, `bigint`, `string` |
 | `BIGINT` | `number` when within `±2^53`, else `bigint` (`int64As: 'auto'`, configurable) | `number`, `bigint`, `string` |
 | `INT128` | `bigint` | `bigint`, `number`, `string` |
-| `NUMERIC`/`DECIMAL(p,s)` | `number` (lossy beyond 2^53 — see note) | `string` (exact), `number`, `bigint` |
+| `NUMERIC`/`DECIMAL(p,s)` | `number` (lossy beyond 2^53), or the exact `string` with `numerics: 'string'` / `'safe'` — see below | `string` (exact), `number`, `bigint` |
 | `FLOAT`, `DOUBLE PRECISION` | `number` | `number` |
 | `DECFLOAT(16/34)` | `string` (exact, incl. `'Infinity'`/`'NaN'`) | `string`, `number` |
 | `CHAR`, `VARCHAR` | `string` | `string` |
@@ -19,7 +19,9 @@ Firebird 4 additions that trip up older drivers.
 
 `int64As` (connection option) controls scale-0 `BIGINT` decoding: `'auto'`
 (default — `number` when the value fits safely, `bigint` otherwise),
-`'bigint'`, or `'number'`.
+`'bigint'`, or `'number'` (lossy beyond 2^53). `SMALLINT`/`INTEGER` always
+decode to `number` and `INT128` always to `bigint`. Scaled `NUMERIC`/`DECIMAL`
+columns are not integers and follow `numerics` instead (next to last section).
 
 ::: warning Naive TIMESTAMP ⇄ `Date` uses local wall-clock
 A JS `Date` binds to a timezone-naive `TIMESTAMP`/`DATE`/`TIME` by its **local
@@ -111,17 +113,47 @@ bind losslessly), including the DECFLOAT specials — `'Infinity'`,
 `'-Infinity'` and `'NaN'` decode as those strings and bind back as parameters
 (JS `Infinity`/`NaN` numbers work too).
 
-## NUMERIC/DECIMAL: numbers out, exact strings in
+## NUMERIC/DECIMAL: exact strings on request
 
-Scaled `NUMERIC`/`DECIMAL` columns decode to JS `number` — convenient for the
-common case, and documented as lossy beyond 2^53 total digits of scaled value.
-When you need exactness, keep the money in `DECFLOAT` (decodes to exact
-strings) or select `cast(col as varchar(…))`.
+Scaled `NUMERIC`/`DECIMAL` columns (stored as SMALLINT, INTEGER, BIGINT or,
+on FB4+, INT128 with a scale) decode to JS `number` by default: convenient,
+but a `number` holds about 15–17 significant digits and no exact decimal
+fractions, so `NUMERIC(18,2)` `12345678901234567.89` reads as
+`12345678901234568`. The `numerics` connection option picks another
+representation:
+
+| `numerics` | `NUMERIC(18,2)` `12345678901234567.89` | `NUMERIC(18,4)` `123.45` | `NUMERIC(4,2)` `-0.05` |
+|---|---|---|---|
+| `'number'` (default) | `12345678901234568` | `123.45` | `-0.05` |
+| `'string'` | `'12345678901234567.89'` | `'123.4500'` | `'-0.05'` |
+| `'safe'` | `'12345678901234567.89'` | `123.45` | `-0.05` |
+
+- `'string'` is the exact decimal with every scale digit, the same text the
+  server prints for `cast(x as varchar(…))`. It binds back exactly (see below).
+- `'safe'` returns a `number` when that number prints back as exactly the
+  stored decimal (always true up to 15 significant digits), and the exact
+  string otherwise. Check `typeof` before doing arithmetic.
+
+```ts
+const db = await connect({ …, numerics: 'string' });
+await db.query('select price from items');                         // [{ PRICE: '1234.50' }]
+await db.query('select price from items', [], { numerics: 'number' }); // per-query override
+```
+
+The option is per connection and can be overridden per query
+(`QueryOptions.numerics`; prepared statements and streams accept it too).
+Scale-0 integers are not affected: `BIGINT` follows `int64As`, `INT128` is
+always a `bigint`. For arbitrary-precision arithmetic, hand the strings to a
+decimal library. node-firebird calls the same idea `numericMode`; node-postgres
+returns `NUMERIC` as a string by default.
+
+The [Drizzle adapter](./drizzle#numeric-and-decimal) asks for exact strings
+on its column-mapped queries, so Drizzle's `numeric()` is exact.
 
 **Binding** is exact from strings: `'0.1'` is scaled by string arithmetic,
 never via `parseFloat`. This matters doubly in [`executeBatch`](./batch),
 where out-of-range and precision-overflow values are rejected client-side with
-the offending row's index.
+the offending row's index. `DECFLOAT` columns always decode to exact strings.
 
 ## Character sets
 

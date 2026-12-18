@@ -9,7 +9,7 @@ import {
   type PreparedQueryConfig,
   type SelectedFieldsOrdered,
 } from 'drizzle-orm/pg-core';
-import type { Attachment, Transaction as CoreTransaction, TransactionOptions } from '@fast-firebird/core';
+import type { Attachment, QueryOptions, Transaction as CoreTransaction, TransactionOptions } from '@fast-firebird/core';
 
 /** What the prepared query runs against — an Attachment or a live Transaction. */
 type Runner = Pick<Attachment, 'run'>;
@@ -73,6 +73,8 @@ export class FirebirdPreparedQuery<T extends PreparedQueryConfig> extends PgPrep
     private readonly fields: SelectedFieldsOrdered | undefined,
     private readonly _isResponseInArrayMode: boolean,
     private readonly customResultMapper?: (rows: unknown[][]) => T['execute'],
+    /** NUMERIC/DECIMAL decoding for column-mapped results (see FirebirdDrizzleConfig). */
+    private readonly numerics: QueryOptions['numerics'] = 'string',
   ) {
     super(query, undefined, undefined);
   }
@@ -84,7 +86,9 @@ export class FirebirdPreparedQuery<T extends PreparedQueryConfig> extends PgPrep
       const r = await this.runner.run(this.query.sql, params as never[]);
       return { rows: r.rows, rowCount: r.rowsAffected } as T['execute'];
     }
-    const r = await this.runner.run(this.query.sql, params as never[], { rowMode: 'array' });
+    // Exact NUMERIC/DECIMAL strings, as drizzle's numeric() expects (pg
+    // returns NUMERIC as text): its 'number'/'bigint' modes convert from there.
+    const r = await this.runner.run(this.query.sql, params as never[], { rowMode: 'array', numerics: this.numerics });
     const rows = r.rows as unknown as unknown[][];
     return (
       customResultMapper ? customResultMapper(rows) : rows.map((row) => mapResultRow(fields!, row, this.joinsNotNullableMap))
@@ -113,6 +117,7 @@ export class FirebirdSession<
     private readonly schema: unknown,
     /** When inside a transaction, statements run here instead of on `attachment`. */
     private readonly runner: Runner = attachment,
+    private readonly numerics: QueryOptions['numerics'] = 'string',
   ) {
     super(dialect);
   }
@@ -124,7 +129,7 @@ export class FirebirdSession<
     isResponseInArrayMode: boolean,
     customResultMapper?: (rows: unknown[][]) => T['execute'],
   ): PgPreparedQuery<T> {
-    return new FirebirdPreparedQuery<T>(this.runner, query, fields, isResponseInArrayMode, customResultMapper);
+    return new FirebirdPreparedQuery<T>(this.runner, query, fields, isResponseInArrayMode, customResultMapper, this.numerics);
   }
 
   override async transaction<T>(
@@ -137,6 +142,7 @@ export class FirebirdSession<
         this.dialect as PgDialect,
         this.schema,
         coreTx,
+        this.numerics,
       );
       const tx = new FirebirdTransaction<TFullSchema>(this.dialect as PgDialect, txSession, this.schema as never, coreTx);
       return transaction(tx as PgTransaction<FirebirdQueryResultHKT, TFullSchema, never>);
