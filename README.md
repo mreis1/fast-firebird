@@ -592,6 +592,14 @@ milliseconds instead of blocking for its whole lock wait. The price is a
 re-prepare per statement on the next checkout — keep the default (`'keep'`)
 for hot OLTP pools.
 
+`resetOnRelease: true` (Firebird 4+) runs `ALTER SESSION RESET` on every
+released connection, in the background, before the next borrower gets it: context
+variables, session GTT rows, role and session settings never leak between
+checkouts. It costs one round trip per release, and cached statements survive.
+A connection released with an open transaction is discarded. Firebird 3 has no
+such statement, so the pool refuses to connect there instead of silently skipping
+the reset. See the [pooling guide](docs/guide/pooling.md).
+
 For parallel work, `pool.map` runs a function over items across connections
 with bounded concurrency (results in input order):
 

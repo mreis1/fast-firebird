@@ -1,4 +1,5 @@
 import { connect, type Attachment, type ConnectInput } from '../api/attachment.js';
+import { FirebirdError } from '../api/errors.js';
 import type { Transaction } from '../api/transaction.js';
 import type { TransactionOptions } from '../protocol/transaction.js';
 import type { QueryResult, Row } from '../api/session.js';
@@ -45,6 +46,20 @@ export interface PoolOptions extends ConnectInput {
    *    unconditionally.
    */
   statementCache?: 'keep' | 'clear-on-release';
+  /**
+   * Run `ALTER SESSION RESET` (Firebird 4+) on every connection that comes
+   * back to the pool, before it is parked or handed to a waiter, so no
+   * session state leaks to the next borrower: context variables
+   * (`rdb$set_context('USER_SESSION', …)`), session GTT rows, `SET ROLE`,
+   * `SET TIME ZONE`, `SET BIND`, `SET STATEMENT TIMEOUT`. Costs one round
+   * trip per release, off the borrower's path; prepared statements survive,
+   * and the reset doubles as the liveness check (no borrow ping right after).
+   * A connection whose reset fails — typically a transaction left open — is
+   * discarded instead of reused. Firebird 3 has no such statement: the pool
+   * refuses to open connections there (the first acquire rejects). Default
+   * false.
+   */
+  resetOnRelease?: boolean;
 }
 
 export interface PoolStats {
@@ -84,6 +99,9 @@ export class Pool {
   private readonly validateOnAcquire: boolean;
   private readonly validateAfterIdleMs: number;
   private readonly statementCacheMode: 'keep' | 'clear-on-release';
+  private readonly resetOnRelease: boolean;
+  /** Released connections whose session reset is still running (count toward `max`). */
+  private readonly resetting = new Set<Attachment>();
   private pendingCreates = 0;
   /** The subset of `pendingCreates` started on behalf of queued waiters. */
   private waiterCreates = 0;
@@ -98,15 +116,18 @@ export class Pool {
     this.validateOnAcquire = options.validateOnAcquire ?? true;
     this.validateAfterIdleMs = Math.max(0, options.validateAfterIdleMs ?? 1000);
     this.statementCacheMode = options.statementCache ?? 'keep';
+    this.resetOnRelease = options.resetOnRelease ?? false;
   }
 
   /** Physical connections that exist or are being created. */
   private get size(): number {
-    return this.idle.length + this.inUse.size + this.pendingCreates;
+    return this.idle.length + this.inUse.size + this.resetting.size + this.pendingCreates;
   }
 
+  /** `inUse` includes released connections whose session reset is still running. */
   stats(): PoolStats {
-    return { total: this.idle.length + this.inUse.size, idle: this.idle.length, inUse: this.inUse.size, pending: this.waiters.length };
+    const inUse = this.inUse.size + this.resetting.size;
+    return { total: this.idle.length + inUse, idle: this.idle.length, inUse, pending: this.waiters.length };
   }
 
   /** Warm the pool up to `min` connections. Optional — acquire is lazy anyway. */
@@ -130,8 +151,17 @@ export class Pool {
     }
   }
 
-  private newConnection(): Promise<Attachment> {
-    return connect(this.options);
+  private async newConnection(): Promise<Attachment> {
+    const conn = await connect(this.options);
+    if (this.resetOnRelease && !conn.supportsSessionReset) {
+      // Silently skipping the reset would leak session state between
+      // borrowers — exactly what the option promises to prevent.
+      void conn.disconnect().catch(() => undefined);
+      throw new FirebirdError(
+        `resetOnRelease needs Firebird 4 or later (ALTER SESSION RESET); this server speaks wire protocol ${conn.protocolVersion} (Firebird 3) — drop the option for this server`,
+      );
+    }
+    return conn;
   }
 
   /**
@@ -158,10 +188,13 @@ export class Pool {
     this.pendingCreates--;
     this.waiterCreates--;
     if (conn) {
-      // Same path as a returned connection: next waiter, else idle, and
-      // discarded if the pool closed meanwhile.
-      this.inUse.add(conn);
-      this.release(conn);
+      // Next waiter, else idle; discarded if the pool closed meanwhile. A
+      // brand-new session needs no reset, so this skips release().
+      if (this.closed) {
+        void conn.disconnect().catch(() => undefined);
+        return;
+      }
+      this.park(conn, false);
       return;
     }
     const waiter = this.waiters.shift();
@@ -263,7 +296,42 @@ export class Pool {
       this.serveWaiters();
       return;
     }
+    if (this.resetOnRelease) {
+      this.resetThenPark(conn);
+      return;
+    }
+    this.park(conn, this.statementCacheMode === 'clear-on-release');
+  }
+
+  /**
+   * Session reset before reuse. The connection is in neither `idle` nor
+   * `inUse` meanwhile (so it can be neither borrowed nor released twice) but
+   * still counts toward `max`. A cache clear rides the reset's packet.
+   */
+  private resetThenPark(conn: Attachment): void {
+    this.resetting.add(conn);
     const clear = this.statementCacheMode === 'clear-on-release';
+    conn.resetSession({ clearStatementCache: clear }).then(
+      () => {
+        this.resetting.delete(conn);
+        if (this.closed || !conn.isAlive) {
+          void conn.disconnect().catch(() => undefined);
+          this.serveWaiters();
+          return;
+        }
+        this.park(conn, false);
+      },
+      () => {
+        // Open transaction, dead connection, failed reset: never reuse it.
+        this.resetting.delete(conn);
+        void conn.disconnect().catch(() => undefined);
+        this.serveWaiters();
+      },
+    );
+  }
+
+  /** Hand a healthy connection to the next waiter, else park it idle. */
+  private park(conn: Attachment, clear: boolean): void {
     const waiter = this.waiters.shift();
     if (waiter) {
       // Hand-off to a waiter: drop the entries now — the deferred frees ride
@@ -385,9 +453,10 @@ export class Pool {
       clearTimeout(w.timer);
       w.reject(new Error('Pool is closing'));
     }
-    const all = [...this.idle.map((e) => e.conn), ...this.inUse];
+    const all = [...this.idle.map((e) => e.conn), ...this.inUse, ...this.resetting];
     this.idle.length = 0;
     this.inUse.clear();
+    this.resetting.clear();
     await Promise.all(all.map((c) => c.disconnect(options).catch(() => undefined)));
   }
 }

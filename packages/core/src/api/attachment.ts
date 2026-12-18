@@ -12,7 +12,8 @@ import {
   type Row,
   type SessionContext,
 } from './session.js';
-import { FirebirdBlobError, FirebirdConnectionError } from './errors.js';
+import { FirebirdBlobError, FirebirdConnectionError, FirebirdError } from './errors.js';
+import { executeImmediate } from '../protocol/statement.js';
 import { throwIfAborted } from './cancel.js';
 import { StatementCache } from './statement-cache.js';
 import { InlineBlobCache } from './inline-cache.js';
@@ -468,6 +469,39 @@ export class Attachment {
       this.wire.writer.int32(Op.ping);
       this.wire.flush(); // the deferred frees ride this packet
       await this.wire.readResponse();
+    });
+  }
+
+  /** True when the server supports `ALTER SESSION RESET` (Firebird 4+, protocol >= 16). */
+  get supportsSessionReset(): boolean {
+    return this.protocolVersion >= 16;
+  }
+
+  /**
+   * `ALTER SESSION RESET` (Firebird 4+), in one round trip and outside any
+   * transaction: clears context variables (`rdb$set_context('USER_SESSION',
+   * …)`), the contents of session-scoped GTTs, the role, the session time
+   * zone, `SET BIND` coercions and session/statement timeouts back to their
+   * values at attach, and runs the database's ON DISCONNECT then ON CONNECT
+   * triggers. Prepared statements (and this connection's statement cache)
+   * survive.
+   *
+   * Fails while a transaction is open on the connection ("Cannot reset user
+   * session / There are open transactions"), leaving the session unchanged.
+   * A failure inside the reset itself shuts the attachment down (SQLSTATE
+   * 08003, `isAlive` false). With `clearStatementCache`, the cached
+   * statements are freed in the same packet.
+   */
+  async resetSession(options?: { clearStatementCache?: boolean }): Promise<void> {
+    if (!this.supportsSessionReset) {
+      throw new FirebirdError(
+        `ALTER SESSION RESET needs Firebird 4 or later; this server speaks wire protocol ${this.protocolVersion} (Firebird 3)`,
+      );
+    }
+    await this.withLock(async () => {
+      // The deferred op_free_statements ride the reset's packet.
+      if (options?.clearStatementCache) this.session.cache?.clear();
+      await executeImmediate(this.wire, 0, 'ALTER SESSION RESET');
     });
   }
 
