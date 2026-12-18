@@ -56,6 +56,29 @@ Windows and Delphi actually do:
 - Clean cells (no byte in `0x80–0x9F`) take a native fast path, so plain
   ASCII and accented Latin text decode at close to `Buffer` speed.
 
+## Text written in the SQL itself
+
+Literals, aliases and identifiers typed into the statement travel in the
+connection charset, exactly like bound parameters: over `WIN1252`,
+`insert … values ('10€')` stores the same three bytes as binding `'10€'`.
+(Before 0.2.1 the statement always went out as UTF-8, so a literal `€` was
+stored as five bytes and read back as `10â‚¬`.)
+
+On a `NONE` connection with `charsetNoneEncoding` or a `transcodeAdapter`,
+string literals take that encoding and everything else (keywords,
+identifiers, comments) stays UTF-8, because identifiers are stored in the
+UTF-8 system tables. Two consequences:
+
+- A literal with an introducer keeps its charset: `_UTF8 'ação'` goes out as
+  UTF-8.
+- The stored *source text* of a procedure or trigger shows `?` for non-ASCII
+  literals, because the server converts it to UTF-8. The compiled code is
+  correct and returns `Preço 10€`; only tools that display the source see
+  `?`. Create PSQL objects over a `WIN1252` connection if the source text
+  matters.
+
+A `NONE` connection with no encoding configured still sends UTF-8, as before.
+
 ## Mislabeled columns: declared `ISO8859_1`, actual win1252 {#mislabeled}
 
 A nastier variant of the legacy problem: the database and columns are

@@ -2,6 +2,7 @@ import { Transport } from './transport.js';
 import { XdrWriter } from './xdr.js';
 import { IscArg, Op } from './constants.js';
 import { FirebirdError, type StatusVectorArg } from '../api/errors.js';
+import type { ConnectionTextCodec } from '../charset/decoder.js';
 import messageTable from './messages.json' with { type: 'json' };
 
 const MESSAGES = messageTable as Record<string, { m: string; s?: string }>;
@@ -51,6 +52,12 @@ export class WireConnection {
    */
   onInlineBlob?: (txId: number, blobId: Buffer, info: Buffer, data: Buffer) => void;
 
+  /**
+   * Connection-charset text: SQL statements out; column names and error
+   * messages in. UTF-8 until the attachment installs the real one.
+   */
+  text: ConnectionTextCodec = { encode: (v) => Buffer.from(v, 'utf8'), decode: (b) => b.toString('utf8') };
+
   constructor(readonly transport: Transport) {}
 
   flush(): void {
@@ -77,8 +84,14 @@ export class WireConnection {
     return data.subarray(0, len);
   }
 
+  /** Protocol strings (plugin names, keys): always ASCII/UTF-8. */
   async readString(): Promise<string> {
     return (await this.readOpaque()).toString('utf8');
+  }
+
+  /** Server text in the connection charset (status-vector arguments). */
+  async readText(): Promise<string> {
+    return this.text.decode(await this.readOpaque());
   }
 
   /**
@@ -156,19 +169,19 @@ export class WireConnection {
         }
         case IscArg.string:
         case IscArg.cstring: {
-          const s = await this.readString();
+          const s = await this.readText();
           args.push({ type: 'string', value: s });
           current?.params.push(s);
           break;
         }
         case IscArg.interpreted: {
-          const s = await this.readString();
+          const s = await this.readText();
           args.push({ type: 'interpreted', value: s });
           if (current) current.interpreted = s;
           break;
         }
         case IscArg.sql_state: {
-          const s = await this.readString();
+          const s = await this.readText();
           args.push({ type: 'sql_state', value: s });
           sqlState = s;
           break;

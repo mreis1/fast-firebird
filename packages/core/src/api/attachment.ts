@@ -1,4 +1,5 @@
 import { Transport } from '../protocol/transport.js';
+import { connectionTextCodec } from '../charset/decoder.js';
 import { WireConnection } from '../protocol/wire.js';
 import { performHandshake, type HandshakeResult } from '../protocol/handshake.js';
 import { attachDatabase, createDatabase, detachDatabase, dropDatabase } from '../protocol/attach.js';
@@ -92,6 +93,12 @@ export class Attachment {
       wire.inlineBlobSize = options.maxInlineBlobSize;
       wire.onInlineBlob = (txId, blobId, _info, data) => inline!.store(txId, blobId, data);
     }
+    wire.text = connectionTextCodec({
+      connectionCharset: options.charset,
+      charsetNoneEncoding: options.charsetNoneEncoding,
+      transcodeAdapter: options.transcodeAdapter,
+      transliterations: options.transliterations,
+    });
     return {
       wire,
       dbHandle: this.currentDbHandle,

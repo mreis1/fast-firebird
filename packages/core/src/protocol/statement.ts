@@ -37,7 +37,7 @@ export async function allocateAndPrepare(
     .int32(txHandle)
     .int32(STATEMENT_HANDLE_PLACEHOLDER)
     .int32(SQL_DIALECT_CURRENT)
-    .string(sql)
+    .opaque(wire.text.encode(sql))
     .opaque(DESCRIBE_INFO_ITEMS)
     .int32(65535);
   // Protocol 20 (FB6): trailing p_sqlst_flags (xdr short = 4 bytes on the
@@ -48,7 +48,7 @@ export async function allocateAndPrepare(
   const allocResp = await wire.readResponse(); // op_allocate_statement
   const handle = allocResp.handle;
   const prepResp = await wire.readResponse(); // op_prepare_statement
-  const description = parseDescribe(prepResp.data);
+  const description = parseDescribe(prepResp.data, wire.text.decode);
 
   // Text codecs are attached by the caller once column metadata is known.
   const columnReaders = description.outputs.map((d) => makeColumnReader(d, null, int64As, tzMode));

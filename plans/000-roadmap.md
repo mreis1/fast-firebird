@@ -496,8 +496,8 @@ described as `blr_blob2` (FB6 snapshots since Dec 2026 reject the old form);
 TIMESTAMP an hour off on DST-change days; years 0–99 read/written as 19xx.
 
 Open, in order:
-1. SQL text, column names and errors ignore the connection charset. Verified:
-   a `'10€'` literal over WIN1252 or NONE is stored as UTF-8 bytes, silently.
+1. ~~SQL text, column names and errors ignore the connection charset~~ —
+   FIXED 2026-12-18 (`connectionTextCodec`; NONE encodes literals only).
 2. `Date` bound to TIMESTAMP WITH TIME ZONE is sent as zoneless local time.
 3. Feature candidates: exact numerics, query timeouts/cancel, skipping the ping
    on recently used pool connections, string/Temporal dates, auth/crypt
