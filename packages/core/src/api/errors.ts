@@ -36,3 +36,35 @@ export class FirebirdProtocolError extends FirebirdError {
 export class FirebirdBlobError extends FirebirdError {
   override name = 'FirebirdBlobError';
 }
+
+/** isc_cancelled: "operation was cancelled" (SQLSTATE HY008). */
+export const ISC_CANCELLED = 335544794;
+
+/**
+ * Secondary codes the server adds after isc_cancelled when a statement
+ * timeout fired: config level (firebird.conf `StatementTimeout`), attachment
+ * level (`SET STATEMENT TIMEOUT`) and statement level (`statementTimeoutMs`).
+ */
+export const STATEMENT_TIMEOUT_CODES: ReadonlySet<number> = new Set([335545127, 335545128, 335545129]);
+
+/**
+ * The operation was cancelled: by an `AbortSignal` (the driver sent
+ * `op_cancel`, or the signal fired before the statement reached the wire),
+ * by another attachment (`delete from mon$statements`), or by a timeout (see
+ * {@link FirebirdStatementTimeoutError}). The connection stays usable.
+ * `gdsCode` is always isc_cancelled (335544794); when an `AbortSignal` caused
+ * it, `cause` holds `signal.reason`.
+ */
+export class FirebirdCancelledError extends FirebirdError {
+  override name = 'FirebirdCancelledError';
+}
+
+/**
+ * A statement timeout expired: `statementTimeoutMs` (per query or per
+ * connection), `SET STATEMENT TIMEOUT`, or the server's `StatementTimeout`
+ * setting. A subclass of {@link FirebirdCancelledError}; the connection stays
+ * usable.
+ */
+export class FirebirdStatementTimeoutError extends FirebirdCancelledError {
+  override name = 'FirebirdStatementTimeoutError';
+}

@@ -1,8 +1,9 @@
 import { FreeStatement } from '../protocol/constants.js';
 import { freeStatement, type PreparedStatementInfo } from '../protocol/statement.js';
-import { executePrepared, type QueryOptions, type QueryResult, type Row } from './session.js';
+import { cancellable, executePrepared, type QueryOptions, type QueryResult, type Row } from './session.js';
 import { blobsMayProduceLazy } from './options.js';
 import { FirebirdBlobError } from './errors.js';
+import { throwIfAborted } from './cancel.js';
 import { bindNamedParams, isNamedParams, FirebirdParamError, type QueryParams } from './named-params.js';
 import { executeBatchPrepared, type BatchOptions, type BatchResult, type BatchRows } from './batch.js';
 import type { SqlVarDesc } from '../protocol/info.js';
@@ -68,7 +69,7 @@ export class PreparedStatement {
     this.assertOpen();
     const bound = this.bind(params);
     if (tx) {
-      return this.att.withLock(() =>
+      return cancellable(this.att.session, options ?? {}, (fn) => this.att.withLock(fn), () =>
         executePrepared(this.att.session, tx.handle, this.info, bound, true, {
           query: options ?? {},
           txAlive: () => !tx.isFinished && this.att.isAlive,
@@ -80,14 +81,16 @@ export class PreparedStatement {
         "lazy blob modes require an explicit transaction — pass a tx to stmt.run(params, tx, {blobs:'lazy'})",
       );
     }
+    throwIfAborted(options?.signal);
     const own = await this.att.startTransaction();
     try {
-      const result = await this.att.withLock(() =>
+      const result = await cancellable(this.att.session, options ?? {}, (fn) => this.att.withLock(fn), () =>
         executePrepared(this.att.session, own.handle, this.info, bound, true, {
           query: options ?? {},
           txAlive: () => !own.isFinished,
         }),
       );
+      throwIfAborted(options?.signal); // aborted after the statement: roll back, don't commit
       await own.commit();
       return result as QueryResult<T>;
     } catch (err) {

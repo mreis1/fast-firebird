@@ -85,6 +85,11 @@ export interface ExecutePiggyback {
   recordCounts?: boolean;
   /** Column readers for the singleton row (default: the statement's own). */
   readers?: ColumnReader[];
+  /**
+   * Statement timeout in ms (p_sqldata_timeout, protocol >= 16 / FB4+;
+   * ignored below). 0 = none.
+   */
+  timeoutMs?: number;
 }
 
 export interface ExecuteResult {
@@ -131,7 +136,7 @@ export async function executeStatement(
   if (useExecute2) {
     w.opaque(stmt.outputBlr).int32(0);
   }
-  if (wire.protocolVersion >= 16) w.int32(0); // p_sqldata_timeout
+  if (wire.protocolVersion >= 16) w.uint32(piggyback.timeoutMs ?? 0); // p_sqldata_timeout (ms)
   if (wire.protocolVersion >= 18) w.int32(0); // p_sqldata_cursor_flags
   if (wire.protocolVersion >= 19) w.int32(wire.inlineBlobSize); // p_sqldata_inline_blob_size
 
@@ -246,4 +251,24 @@ export function freeStatement(wire: WireConnection, stmtHandle: number, action: 
   wire.writer.int32(Op.free_statement).int32(stmtHandle).int32(action);
   wire.markDeferred();
   if (immediate) wire.flush();
+}
+
+/**
+ * op_exec_immediate: run a parameterless, row-less statement in one round
+ * trip, without allocating a statement handle. `txHandle` 0 is accepted only
+ * for session-management statements (ALTER SESSION RESET, SET ROLE, …) and
+ * SET TRANSACTION; anything else fails with isc_bad_trans_handle.
+ */
+export async function executeImmediate(wire: WireConnection, txHandle: number, sql: string): Promise<void> {
+  const w = wire.writer;
+  w.int32(Op.exec_immediate)
+    .int32(txHandle)
+    .int32(0) // p_sqlst_statement: unused by op_exec_immediate
+    .int32(SQL_DIALECT_CURRENT)
+    .opaque(wire.text.encode(sql))
+    .opaque(Buffer.alloc(0)) // no info items
+    .int32(0); // buffer length
+  if (wire.protocolVersion >= 20) w.int32(0); // p_sqlst_flags (FB6)
+  wire.flush();
+  await wire.readResponse();
 }

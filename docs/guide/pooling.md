@@ -48,7 +48,40 @@ rather than an acquire timeout.
 
 `pool.close()` waits for the operation each borrowed connection has on the
 wire, then disconnects it. Anything a borrower issues afterwards is rejected,
-so drain your own work first if it must complete.
+so drain your own work first if it must complete. `pool.close({ timeoutMs })`
+bounds that wait: a connection still busy when it expires is closed hard and
+its running call rejects (see [Cancellation and
+timeouts](./queries#cancellation-and-timeouts)).
+
+## Clean sessions for every borrower: `resetOnRelease` (Firebird 4+)
+
+A pooled connection is one long Firebird session shared by successive
+borrowers, and session state outlives a checkout: context variables set with
+`rdb$set_context('USER_SESSION', …)` (a common way to carry a tenant or user
+id into triggers), rows in `on commit preserve rows` GTTs, `SET ROLE`,
+`SET TIME ZONE`, `SET BIND`, `SET STATEMENT TIMEOUT`. Opt in to wipe it at
+every release:
+
+```ts
+const pool = await createPool({ …, resetOnRelease: true });
+```
+
+The pool then runs `ALTER SESSION RESET` on each released connection before
+it is parked or handed to a waiter. The server clears the state above,
+restores the attach-time settings and fires the database's ON DISCONNECT and
+ON CONNECT triggers, so keep those cheap.
+
+| Question | Answer |
+|---|---|
+| Cost | One round trip per release (`op_exec_immediate`, no transaction), run in the background: the borrower who released does not wait for it. The next borrower waits only if it asks for that same connection before the reset is done. |
+| Statement cache | Survives. Prepared statements stay valid and warm queries stay one round trip (verified on FB4/5/6). With `statementCache: 'clear-on-release'` the cache frees ride the reset's packet: still one round trip. |
+| Borrow ping | The reset proves the connection alive, so the next borrow inside `validateAfterIdleMs` skips the ping. |
+| Transaction left open | The server refuses the reset ("Cannot reset user session / There are open transactions"). The pool then **discards** the connection instead of reusing it, and the server rolls the transaction back when it disconnects. |
+| Reset fails mid-way | The server shuts the attachment down (SQLSTATE `08003`) and the pool discards it. |
+| Firebird 3 | There is no `ALTER SESSION RESET`, so the pool refuses to open connections: the first acquire rejects with "resetOnRelease needs Firebird 4 or later". Skipping the reset silently would leak exactly the state the option promises to clear. Drop the option for Firebird 3 servers. |
+
+`Attachment.resetSession()` runs the same reset by hand on any connection
+(`supportsSessionReset` tells whether the server has it).
 
 ## Statement cache vs. DDL: `statementCache: 'clear-on-release'`
 

@@ -25,7 +25,8 @@ import { FirebirdError } from './errors.js';
 import { normalizeParams, type QueryParams } from './named-params.js';
 import type { SqlVarDesc } from '../protocol/info.js';
 import type { WireConnection } from '../protocol/wire.js';
-import { NUMERICS_MODES, oneOf, resolveDatesMode, resolveReadAhead, type BlobMode, type BlobReadAheadOption, type BlobsOption, type ResolvedOptions, type ResolvedReadAhead } from './options.js';
+import { CancelScope, throwIfAborted } from './cancel.js';
+import { clampTimeout, NUMERICS_MODES, oneOf, resolveDatesMode, resolveReadAhead, type BlobMode, type BlobReadAheadOption, type BlobsOption, type ResolvedOptions, type ResolvedReadAhead } from './options.js';
 
 export type Row = Record<string, unknown>;
 
@@ -109,6 +110,22 @@ export interface QueryOptions {
    * `dates` ('date' | 'string' | 'temporal').
    */
   dates?: DatesMode;
+  /**
+   * Cancel the statement when this signal aborts. While the statement runs
+   * on the server the driver sends `op_cancel`; the call then rejects with
+   * `FirebirdCancelledError` (`cause` = `signal.reason`) and the connection
+   * stays usable. A signal that fires before the statement reached the wire
+   * rejects without sending anything; for `query`/`run`/`execute` the
+   * implicit transaction is rolled back. Streams check it per batch.
+   */
+  signal?: AbortSignal;
+  /**
+   * Statement timeout for this call in ms, overriding the connection's
+   * `statementTimeoutMs` (0 = none). Rejects with
+   * `FirebirdStatementTimeoutError`. See
+   * `FirebirdConnectionOptions.statementTimeoutMs`.
+   */
+  statementTimeoutMs?: number;
 }
 
 /** A network-op serializer (Attachment.withLock). */
@@ -136,6 +153,37 @@ export interface RunContext {
 }
 
 const EMPTY_RUN: RunContext = { query: {}, txAlive: () => true };
+
+/** Effective statement timeout (ms) for a run: per-call over connection default. */
+function statementTimeout(query: QueryOptions, opts: ResolvedOptions): number {
+  return query.statementTimeoutMs !== undefined ? clampTimeout(query.statementTimeoutMs) : opts.statementTimeoutMs;
+}
+
+/** Timeout the server enforces (p_sqldata_timeout, FB4+ / protocol >= 16). */
+function nativeTimeout(ctx: SessionContext, query: QueryOptions): number {
+  return ctx.wire.protocolVersion >= 16 ? statementTimeout(query, ctx.opts) : 0;
+}
+
+/** Timeout the driver must emulate with op_cancel (Firebird 3). */
+function emulatedTimeout(ctx: SessionContext, query: QueryOptions): number {
+  return ctx.wire.protocolVersion >= 16 ? 0 : statementTimeout(query, ctx.opts);
+}
+
+/**
+ * Run one statement section `fn` under `lock`, honoring the call's
+ * `signal` and (on Firebird 3) the emulated statement timeout.
+ */
+export async function cancellable<T>(ctx: SessionContext, query: QueryOptions, lock: OpLock, fn: () => Promise<T>): Promise<T> {
+  const emulated = emulatedTimeout(ctx, query);
+  if (!CancelScope.needed(query.signal, emulated)) return lock(fn);
+  throwIfAborted(query.signal);
+  const scope = new CancelScope(ctx.wire, query.signal, emulated);
+  try {
+    return await lock(() => scope.run(fn));
+  } finally {
+    scope.dispose();
+  }
+}
 
 /** Fetch ceiling for a run: per-query override (clamped) over the connection default. */
 function fetchCeiling(run: RunContext, opts: ResolvedOptions): number {
@@ -447,6 +495,7 @@ export async function executePrepared(
     fetchSize: isSelect ? fetchCount : undefined,
     recordCounts: wantsRecordCounts(stmtType),
     readers,
+    timeoutMs: nativeTimeout(ctx, run.query),
   });
 
   // 1. Drain the piggybacked fetch stream (and any follow-up batches).
@@ -666,6 +715,16 @@ export async function* streamRows(
 ): AsyncGenerator<Row> {
   let params: ParamValue[];
   ({ sql, params } = normalizeParams(sql, rawParams));
+  // Cancellation: every execute/fetch section runs through the scope; the
+  // cleanup section (cursor close) and blob read-ahead deliberately do not.
+  const emulated = emulatedTimeout(ctx, run.query);
+  throwIfAborted(run.query.signal);
+  const scope = CancelScope.needed(run.query.signal, emulated) ? new CancelScope(ctx.wire, run.query.signal, emulated) : null;
+  const baseLock = lock;
+  if (scope) {
+    const base = lock;
+    lock = (fn) => base(() => scope.run(fn));
+  }
   if (run.query.expandStar) sql = await lock(() => resolveExpandStar(ctx, txHandle, sql, run));
   const cached = ctx.cache?.get(sql);
   let info: PreparedStatementInfo | null = cached ?? null;
@@ -705,6 +764,7 @@ export async function* streamRows(
         fetchSize: isSelect ? fc : undefined,
         recordCounts: false,
         readers,
+        timeoutMs: nativeTimeout(ctx, run.query),
       });
       let batch;
       if (exec.pendingFetch) {
@@ -722,7 +782,7 @@ export async function* streamRows(
       prefetchCols = mapper!.prefetchableColumns(raCfg.columns);
       if (prefetchCols.length > 0) {
         prefetcher = new BlobPrefetcher(
-          lock,
+          baseLock, // background read-ahead is never the target of a cancel
           ctx.wire,
           txHandle,
           ctx.opts.blobReadChunkSize,
@@ -761,8 +821,9 @@ export async function* streamRows(
     failed = true;
     throw err;
   } finally {
+    scope?.dispose();
     prefetcher?.close();
-    await lock(async () => {
+    await baseLock(async () => {
       if (!info) return;
       if (cursorOpen) freeStatement(ctx.wire, info.handle, FreeStatement.DSQL_close);
       if (failed) {

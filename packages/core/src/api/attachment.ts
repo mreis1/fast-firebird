@@ -13,6 +13,8 @@ import {
   type SessionContext,
 } from './session.js';
 import { FirebirdAuthError, FirebirdBlobError, FirebirdConnectionError, FirebirdError } from './errors.js';
+import { executeImmediate } from '../protocol/statement.js';
+import { throwIfAborted } from './cancel.js';
 import { StatementCache } from './statement-cache.js';
 import { InlineBlobCache } from './inline-cache.js';
 import { PreparedStatement } from './prepared.js';
@@ -37,6 +39,8 @@ export type ConnectInput = FirebirdConnectionOptions & LegacyOptionAliases;
 /** An open database attachment. Obtain via `connect()` or `createDatabase()`. */
 export class Attachment {
   private detached = false;
+  /** Set by the first `disconnect()`; later calls share it. */
+  private closing: Promise<void> | null = null;
   private eventChannel: EventChannel | null = null;
   /** Serializes wire operations — one logical op at a time per connection. */
   private opChain: Promise<unknown> = Promise.resolve();
@@ -175,6 +179,9 @@ export class Attachment {
       host: opts.host,
       port: opts.port,
       connectTimeoutMs: opts.connectTimeoutMs,
+      socketTimeoutMs: opts.socketTimeoutMs,
+      keepAlive: opts.keepAlive,
+      keepAliveInitialDelayMs: opts.keepAliveInitialDelayMs,
     });
     const wire = new WireConnection(transport);
     try {
@@ -344,11 +351,13 @@ export class Attachment {
         "lazy blob modes ('lazy', 'lazy-binary', 'lazy-text') require an explicit transaction or a stream — use db.transaction(tx => tx.query(…, {blobs:…})) or db.queryStream(…, {blobs:…}), or override with {blobs:'eager'}",
       );
     }
+    throwIfAborted(options?.signal);
     const tx = await this.startTransaction();
     try {
       // Through tx.run (not raw runStatement) so a read-only default
       // transaction can auto-upgrade + replay one-shot writes.
       const result = await tx.run<T>(sql, params, options);
+      throwIfAborted(options?.signal); // aborted after the statement: roll back, don't commit
       await tx.commit();
       return result;
     } catch (err) {
@@ -451,6 +460,7 @@ export class Attachment {
   }
 
   async *queryStream<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): AsyncGenerator<T> {
+    throwIfAborted(options?.signal);
     const tx = await this.startTransaction();
     let ok = false;
     try {
@@ -502,6 +512,39 @@ export class Attachment {
     });
   }
 
+  /** True when the server supports `ALTER SESSION RESET` (Firebird 4+, protocol >= 16). */
+  get supportsSessionReset(): boolean {
+    return this.protocolVersion >= 16;
+  }
+
+  /**
+   * `ALTER SESSION RESET` (Firebird 4+), in one round trip and outside any
+   * transaction: clears context variables (`rdb$set_context('USER_SESSION',
+   * …)`), the contents of session-scoped GTTs, the role, the session time
+   * zone, `SET BIND` coercions and session/statement timeouts back to their
+   * values at attach, and runs the database's ON DISCONNECT then ON CONNECT
+   * triggers. Prepared statements (and this connection's statement cache)
+   * survive.
+   *
+   * Fails while a transaction is open on the connection ("Cannot reset user
+   * session / There are open transactions"), leaving the session unchanged.
+   * A failure inside the reset itself shuts the attachment down (SQLSTATE
+   * 08003, `isAlive` false). With `clearStatementCache`, the cached
+   * statements are freed in the same packet.
+   */
+  async resetSession(options?: { clearStatementCache?: boolean }): Promise<void> {
+    if (!this.supportsSessionReset) {
+      throw new FirebirdError(
+        `ALTER SESSION RESET needs Firebird 4 or later; this server speaks wire protocol ${this.protocolVersion} (Firebird 3)`,
+      );
+    }
+    await this.withLock(async () => {
+      // The deferred op_free_statements ride the reset's packet.
+      if (options?.clearStatementCache) this.session.cache?.clear();
+      await executeImmediate(this.wire, 0, 'ALTER SESSION RESET');
+    });
+  }
+
   /** `await using db = await connect(…)` → disconnects at scope exit. */
   async [Symbol.asyncDispose](): Promise<void> {
     await this.disconnect();
@@ -511,13 +554,21 @@ export class Attachment {
    * Detach and close. Waits for the operation currently on the wire (the
    * protocol is strictly request/response, so a detach racing it would steal
    * its reply and strand the caller); work issued afterwards is rejected.
+   *
+   * With `timeoutMs`, that wait is bounded: if the running operation and the
+   * detach have not finished in time (a runaway query, a dead peer), the
+   * socket is closed — the running operation rejects with "Connection
+   * closed" and the server rolls back the attachment's open work when it
+   * notices the dropped connection. Calling again while a disconnect is in
+   * progress returns the same promise.
    */
-  async disconnect(): Promise<void> {
-    if (this.detached) return;
+  disconnect(options?: { timeoutMs?: number }): Promise<void> {
+    if (this.closing) return this.closing;
+    if (this.detached) return Promise.resolve();
     this.detached = true;
     this.eventChannel?.closeAll();
     this.eventChannel = null;
-    await this.withLock(async () => {
+    const work = this.withLock(async () => {
       this.session.inline?.clear();
       try {
         await detachDatabase(this.wire);
@@ -527,6 +578,9 @@ export class Attachment {
         this.wire.close();
       }
     });
+    const timeoutMs = options?.timeoutMs ?? 0;
+    this.closing = timeoutMs > 0 ? boundedClose(work, timeoutMs, () => this.wire.close()) : work;
+    return this.closing;
   }
 
   /** Drops the attached database file on the server, then closes. */
@@ -542,6 +596,27 @@ export class Attachment {
         this.wire.close();
       }
     });
+  }
+}
+
+/**
+ * Wait for `work` at most `ms`; then force-close (which rejects the pending
+ * read, so the op chain — and `work` — finish promptly) and wait for it.
+ */
+async function boundedClose(work: Promise<void>, ms: number, forceClose: () => void): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      forceClose();
+      resolve();
+    }, ms);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([work, expired]);
+    await work;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

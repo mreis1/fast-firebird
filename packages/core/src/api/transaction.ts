@@ -5,7 +5,7 @@ import {
   transactionSnapshotNumber,
   type TransactionOptions,
 } from '../protocol/transaction.js';
-import { runStatement, streamRows, type QueryOptions, type QueryResult, type RunContext, type Row } from './session.js';
+import { cancellable, runStatement, streamRows, type QueryOptions, type QueryResult, type RunContext, type Row } from './session.js';
 import { FirebirdError } from './errors.js';
 import { executeBatchStatement, type BatchOptions, type BatchResult, type BatchRows } from './batch.js';
 import type { QueryParams } from './named-params.js';
@@ -121,7 +121,9 @@ export class Transaction {
   async run<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): Promise<QueryResult<T>> {
     this.assertActive();
     const attempt = () =>
-      this.att.withLock(() => runStatement(this.att.session, this.handle, sql, params, this.runContext(options)));
+      cancellable(this.att.session, options ?? {}, (fn) => this.att.withLock(fn), () =>
+        runStatement(this.att.session, this.handle, sql, params, this.runContext(options)),
+      );
     try {
       return (await attempt()) as QueryResult<T>;
     } catch (err) {

@@ -248,6 +248,9 @@ which is both safer and faster (prepared-statement reuse).
 | `lowercase_keys` | keys as reported (alias in SQL if needed) |
 | `Firebird.escape(v)` | use parameters (`?` / `@name`) |
 | `db.attachEvent(cb)` | `await db.events(['name'])` → EventEmitter |
+| pool `resetOnRelease` | pool `resetOnRelease` (Firebird 4+, `ALTER SESSION RESET`; refuses Firebird 3, discards connections released with an open transaction) |
+| `socketTimeout` | `socketTimeoutMs` — counts only while a response is awaited, so idle connections never time out |
+| (none) | `signal` (AbortSignal → `op_cancel`), `statementTimeoutMs`, `disconnect({ timeoutMs })` — see [Cancellation and timeouts](./queries#cancellation-and-timeouts) |
 | *(gbak via CLI)* | `connectService()` → `svc.backup()/restore()` (server-side) |
 | *(no equivalent)* | `executeBatch`, prepared statements + cache, `expandStar`/column filters, savepoint nesting, `ZonedDate`, INT128/DECFLOAT, wire crypt/compression, Drizzle adapter |
 

@@ -248,6 +248,23 @@ Fetching is adaptive by default (batches sized from the described row width
 against a byte budget, ramping up across a scan). `fetchSize` — per connection
 or per query — is the ceiling on rows per fetch round trip.
 
+### Cancellation & timeouts
+
+```ts
+await db.query(slowSql, [], { signal: AbortSignal.timeout(5_000) }); // op_cancel → FirebirdCancelledError
+await db.query(slowSql, [], { statementTimeoutMs: 30_000 });         // FirebirdStatementTimeoutError
+const db2 = await connect({ …, statementTimeoutMs: 30_000, socketTimeoutMs: 60_000, keepAlive: true });
+await db2.disconnect({ timeoutMs: 2_000 });                          // never hangs on a runaway query
+```
+
+An aborted signal sends `op_cancel` while the statement runs; the call rejects
+with `FirebirdCancelledError` and the connection stays usable. `statementTimeoutMs`
+(connection default or per call) is enforced by the server on Firebird 4+ and
+emulated with `op_cancel` on Firebird 3. `socketTimeoutMs` fails a connection
+whose server went silent while a response was awaited (idle connections never
+time out). All are off by default. See the
+[queries guide](docs/guide/queries.md#cancellation-and-timeouts).
+
 ## Transactions
 
 ```ts
@@ -618,6 +635,14 @@ so a *waiting* `recreate`/`alter`/`drop` from any other connection proceeds in
 milliseconds instead of blocking for its whole lock wait. The price is a
 re-prepare per statement on the next checkout — keep the default (`'keep'`)
 for hot OLTP pools.
+
+`resetOnRelease: true` (Firebird 4+) runs `ALTER SESSION RESET` on every
+released connection, in the background, before the next borrower gets it: context
+variables, session GTT rows, role and session settings never leak between
+checkouts. It costs one round trip per release, and cached statements survive.
+A connection released with an open transaction is discarded. Firebird 3 has no
+such statement, so the pool refuses to connect there instead of silently skipping
+the reset. See the [pooling guide](docs/guide/pooling.md).
 
 For parallel work, `pool.map` runs a function over items across connections
 with bounded concurrency (results in input order):

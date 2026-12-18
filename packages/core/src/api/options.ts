@@ -117,6 +117,32 @@ export interface FirebirdConnectionOptions {
   pageSize?: number;
 
   connectTimeoutMs?: number;
+  /**
+   * Fail the connection when the server sends nothing for this long while a
+   * response is awaited (a dead peer, a silent network drop, a stalled
+   * server). The pending operation rejects with `FirebirdConnectionError`,
+   * the socket is closed and `isAlive` turns false. Idle connections never
+   * time out. It must exceed your slowest statement: a long query sends
+   * nothing until it finishes — use `statementTimeoutMs` to bound queries.
+   * Default 0 (wait forever).
+   */
+  socketTimeoutMs?: number;
+  /** TCP keepalive (SO_KEEPALIVE) on the main socket. Default false. */
+  keepAlive?: boolean;
+  /** Idle time before the first keepalive probe (ms); 0 = OS default. Default 0. */
+  keepAliveInitialDelayMs?: number;
+  /**
+   * Default statement timeout for every statement this connection runs
+   * (`QueryOptions.statementTimeoutMs` overrides it per call). On expiry the
+   * statement fails with `FirebirdStatementTimeoutError` and the connection
+   * stays usable. Firebird 4+ enforces it server-side (sent with each
+   * execute); on Firebird 3 the driver emulates it with `op_cancel`. The
+   * clock covers execute and every fetch of a cursor — for a stream, time
+   * your code spends between rows counts too. Not applied to `executeBatch`.
+   * Default 0 (none; the server's own `StatementTimeout` setting still
+   * applies on FB4+).
+   */
+  statementTimeoutMs?: number;
 
   wireCrypt?: WireCryptOption;
   /** zlib wire compression (server needs WireCompression=true). Default off. */
@@ -331,6 +357,10 @@ export interface ResolvedOptions {
   lowercaseKeys: boolean;
   pageSize: number;
   connectTimeoutMs: number;
+  socketTimeoutMs: number;
+  keepAlive: boolean;
+  keepAliveInitialDelayMs: number;
+  statementTimeoutMs: number;
   wireCrypt: WireCryptLevel;
   wireCompression: boolean;
   wireCryptPlugin: WireCryptPluginName | WireCryptPluginName[] | undefined;
@@ -386,6 +416,12 @@ export function oneOf<T extends string>(name: string, value: T | undefined, allo
   return value;
 }
 
+/** p_sqldata_timeout is an unsigned 32-bit ms count. @internal */
+export function clampTimeout(v: number | undefined): number {
+  if (!v || !Number.isFinite(v) || v <= 0) return 0;
+  return Math.min(Math.ceil(v), 0xffffffff);
+}
+
 /** Normalizes user options (incl. legacy aliases) into internal options. */
 export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAliases): ResolvedOptions {
   // Fail fast on unknown plugin names (the handshake re-resolves the lists).
@@ -405,6 +441,10 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     lowercaseKeys: raw.lowercaseKeys ?? raw.lowercase_keys ?? false,
     pageSize: raw.pageSize ?? 8192,
     connectTimeoutMs: raw.connectTimeoutMs ?? raw.connectTimeout ?? 10_000,
+    socketTimeoutMs: Math.max(0, raw.socketTimeoutMs ?? 0),
+    keepAlive: raw.keepAlive ?? false,
+    keepAliveInitialDelayMs: Math.max(0, raw.keepAliveInitialDelayMs ?? 0),
+    statementTimeoutMs: clampTimeout(raw.statementTimeoutMs),
     wireCrypt: WIRE_CRYPT_MAP[raw.wireCrypt ?? 'enabled'],
     wireCompression: raw.wireCompression ?? false,
     wireCryptPlugin: raw.wireCryptPlugin,
