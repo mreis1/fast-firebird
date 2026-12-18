@@ -2,6 +2,7 @@ import type { FirebirdTranscodeAdapter } from '../charset/decoder.js';
 import type { CharsetPage } from '../charset/pages.js';
 import type { TransactionOptions } from '../protocol/transaction.js';
 import { WireCryptLevel } from '../protocol/constants.js';
+import { TZ_NAMES } from '../types/timezones.js';
 
 export type WireCryptOption = 'enabled' | 'disabled' | 'required';
 
@@ -183,6 +184,22 @@ export interface FirebirdConnectionOptions {
    */
   timeZones?: 'instant' | 'zoned';
 
+  /**
+   * FB4+: the session time zone, sent at attach (`isc_dpb_session_time_zone`).
+   * The server uses it for every naive ⇄ zoned conversion (casting a
+   * WITH TIME ZONE value to plain TIMESTAMP, comparing naive with zoned
+   * values, zoneless parameters under `SET BIND OF TIME ZONE TO LEGACY`) and
+   * for LOCALTIMESTAMP / LOCALTIME / CURRENT_DATE.
+   * - unset (default): the server's OS zone, as before.
+   * - a region name (`'Europe/Lisbon'`) or an offset (`'+02:00'`, `'-03:30'`).
+   *   Region names are checked against Firebird's zone table client-side.
+   * - `'auto'`: this process's zone (`Intl.DateTimeFormat().resolvedOptions().timeZone`),
+   *   resolved when the options are resolved (once per `connect()` / pool
+   *   connection; `reconnect()` reuses it).
+   * Firebird 3 has no time zone support and ignores the item.
+   */
+  sessionTimeZone?: string | 'auto' | null;
+
   charsetNoneEncoding?: string;
   transcodeAdapter?: FirebirdTranscodeAdapter;
   charsetOverrides?: Record<string, string>;
@@ -247,6 +264,8 @@ export interface ResolvedOptions {
   autoUpgradeReadOnly: boolean;
   defaultTransaction: TransactionOptions;
   timeZones: 'instant' | 'zoned';
+  /** Validated session time zone (`'auto'` already resolved), or null. */
+  sessionTimeZone: string | null;
   blobWriteChunkSize: number;
   blobReadChunkSize: number;
   fetchSize: number;
@@ -292,6 +311,7 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     autoUpgradeReadOnly: raw.autoUpgradeReadOnly ?? false,
     defaultTransaction: raw.defaultTransaction ?? {},
     timeZones: raw.timeZones ?? 'instant',
+    sessionTimeZone: resolveSessionTimeZone(raw.sessionTimeZone),
     // Wire maximum by default — blob throughput is round-trip-bound.
     blobWriteChunkSize: clamp(raw.blobWriteChunkSize ?? raw.blobChunkSize ?? 65_535, 1, 65_535),
     blobReadChunkSize: clamp(raw.blobReadChunkSize ?? 65_535, 1, 65_535),
@@ -303,4 +323,42 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     statementCacheSize: clamp(raw.statementCacheSize ?? 64, 0, 10_000),
     srpSeed: raw.srpSeed,
   };
+}
+
+let tzNamesUpper: Map<string, string> | undefined;
+
+/**
+ * Validate a `sessionTimeZone` value and return the exact text to send.
+ * Offsets are normalized to `+HH:MM`; region names are matched
+ * case-insensitively against Firebird's zone table and returned in its
+ * canonical spelling. `'auto'` becomes the process zone. @internal
+ */
+export function resolveSessionTimeZone(raw: string | null | undefined): string | null {
+  if (raw == null) return null;
+  let name = raw.trim();
+  if (name.toLowerCase() === 'auto') {
+    name = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  }
+  const off = /^([+-])(\d{1,2}):?(\d{2})$/.exec(name);
+  if (off) {
+    const h = Number(off[2]);
+    const m = Number(off[3]);
+    if (h > 14 || m > 59 || h * 60 + m > 14 * 60) {
+      throw new RangeError(`sessionTimeZone: offset '${raw}' is out of range (-14:00 .. +14:00)`);
+    }
+    return `${off[1]}${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  }
+  if (!tzNamesUpper) {
+    tzNamesUpper = new Map();
+    for (const n of TZ_NAMES) tzNamesUpper.set(n.toUpperCase(), n);
+  }
+  const canonical = tzNamesUpper.get(name.toUpperCase());
+  if (!canonical) {
+    throw new RangeError(
+      `sessionTimeZone: unknown time zone '${raw}'` +
+        (raw.trim().toLowerCase() === 'auto' ? ` (process zone '${name}')` : '') +
+        ` — use a Firebird region name such as 'Europe/Lisbon' or an offset such as '+02:00'`,
+    );
+  }
+  return canonical;
 }

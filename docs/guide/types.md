@@ -76,10 +76,39 @@ parameter. Where the server describes a zoned value **without** a zone, the
   `DataTypeCompatibility = 2.5 / 3.0` in the server config;
 - a parameter inside an expression, such as `ts > dateadd(1 day to ?)`.
 
-There, bind a `ZonedDate`, or write `cast(? as timestamp with time zone)`.
+There, bind a `ZonedDate`, write `cast(? as timestamp with time zone)`, or set
+[`sessionTimeZone: 'auto'`](#session-time-zone) so the session zone is the
+app's zone and the wall-clock value means the same instant on both sides.
 `TIME WITH TIME ZONE` with a named zone depends on the date the server assumes
 for daylight saving: prefer `TIMESTAMP WITH TIME ZONE` (Jaybird gives the same
 advice).
+
+## Session time zone (FB4+) {#session-time-zone}
+
+The server converts between naive and zoned values in the **session** time
+zone: `cast(ts_tz as timestamp)`, comparing a `TIMESTAMP` with a
+`TIMESTAMP WITH TIME ZONE`, zoneless parameters (the cases above), and
+`LOCALTIMESTAMP` / `LOCALTIME` / `CURRENT_DATE`. Unless told otherwise the
+session runs in the **server's OS zone**. The `sessionTimeZone` connection
+option sets it at attach (`isc_dpb_session_time_zone`):
+
+```ts
+connect({ …, sessionTimeZone: 'auto' });            // this process's zone (Intl), like Jaybird's default
+connect({ …, sessionTimeZone: 'Europe/Lisbon' });   // a region name
+connect({ …, sessionTimeZone: '+02:00' });          // a fixed offset
+```
+
+| Value | Session zone |
+|---|---|
+| unset (default) | the server's OS zone (unchanged) |
+| `'auto'` | `Intl.DateTimeFormat().resolvedOptions().timeZone`, read once per `connect()` |
+| region name | checked client-side against Firebird's zone table (case-insensitive), sent in canonical spelling; unknown names throw before connecting |
+| `±HH:MM` | normalized to `±HH:MM`, range −14:00 … +14:00 |
+
+It is part of the connection options, so `reconnect()` and every pooled
+connection start in the same zone. A later `SET TIME ZONE` changes only the
+current session, until the next `reconnect()`. Firebird 3 has no time zone
+types and ignores the setting (verified: the attach succeeds, nothing changes).
 
 ## Zone-preserving time zone types (FB4+)
 

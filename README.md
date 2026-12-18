@@ -512,6 +512,17 @@ which was off by the gap between the two zones. A `Date` bound to a naive
 `TIMESTAMP`/`DATE`/`TIME` uses its local wall-clock components. Details and
 limits in [Data types](docs/guide/types.md).
 
+`sessionTimeZone` sets the session time zone at attach (FB4+; FB3 ignores it):
+`'auto'` (the process zone, like Jaybird's default), a region name such as
+`'Europe/Lisbon'` (validated client-side) or an offset such as `'+02:00'`.
+The server uses it for `LOCALTIMESTAMP`/`CURRENT_DATE` and every naive ⇄
+zoned conversion; unset (the default) leaves the server's OS zone. It
+survives `reconnect()` and applies to every pooled connection.
+
+```ts
+const db = await connect({ …, sessionTimeZone: 'auto' });
+```
+
 Named zones come from a table generated from the Firebird source (637 zones,
 tzdata 2026b); offsets decode as `±HH:MM`. Connection-level option (column
 readers are cached per statement). DECFLOAT and INT128 are likewise fully
