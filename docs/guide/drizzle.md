@@ -33,10 +33,46 @@ const rows = await orm.select().from(users).where(eq(users.id, 1));
 Firebird is Postgres-shaped, so the adapter reuses Drizzle's pg-core query
 builder with a Firebird dialect (parameter binding, `FIRST/SKIP` pagination,
 `RETURNING`) and Firebird-correct date/time/blob column types. Nested
-`tx.transaction()` works via savepoints. A `Date` written to a
-`TIMESTAMP WITH TIME ZONE` column keeps its exact instant (zone `+00:00`);
-introspection maps such columns to `timestamp()`, so a schema generated from it
-creates a naive column. 88 integration tests against FB 3/4/5/6.
+`tx.transaction()` works via savepoints. 88 integration tests against
+FB 3/4/5/6.
+
+## `WITH TIME ZONE` columns (FB4+)
+
+Declare them with `withTimezone: true`, as in pg-core:
+
+```ts
+import { ZonedDate } from '@fast-firebird/core';
+
+const events = firebirdTable('EVENTS', {
+  id: integer('ID').primaryKey(),
+  at: timestamp('AT', { withTimezone: true }),                     // Date
+  local: timestamp('LOCAL_AT', { withTimezone: true, mode: 'zoned' }), // ZonedDate
+  opens: time('OPENS', { withTimezone: true }),                    // Date
+});
+```
+
+| Declaration | SQL type | JS type |
+|---|---|---|
+| `timestamp(n)` / `time(n)` | `timestamp` / `time` | `Date` (local wall-clock) |
+| `timestamp(n, { withTimezone: true })` | `timestamp with time zone` | `Date`, the exact instant |
+| `timestamp(n, { withTimezone: true, mode: 'zoned' })` | `timestamp with time zone` | `ZonedDate` (instant + stored zone) |
+| `time(n, { withTimezone: true[, mode: 'zoned'] })` | `time with time zone` | same as `timestamp` |
+
+- `mode: 'date'` (the default) always returns a `Date`, also on a connection
+  opened with `timeZones: 'zoned'` (the column unwraps the `ZonedDate`).
+  A `Date` you write keeps its instant and is stored with zone `+00:00`.
+- `mode: 'zoned'` returns and accepts `ZonedDate`, so a named zone such as
+  `Europe/Lisbon` survives the round trip. It needs the connection option
+  `timeZones: 'zoned'`: through a connection that decodes zoned values as
+  `Date`, the stored zone is not on the wire and reading the column throws.
+- The SQL type matters beyond DDL: multi-row inserts cast every parameter to
+  the column's type. A plain `timestamp()` mapped onto a `WITH TIME ZONE`
+  column casts to naive `timestamp`, and the server then converts in the
+  session time zone, shifting the instant when the app and session zones
+  differ. Declare such columns with `withTimezone: true` (introspection now
+  does).
+
+`mode: 'zoned'` without `withTimezone: true` is a type error (and throws).
 
 ## Relational queries
 
@@ -62,7 +98,8 @@ await migrate(orm, { migrationsFolder: './migrations' }); // 0001_init.sql, 0002
 
 Generate a Drizzle schema from an existing database's RDB$ metadata (tables,
 column types incl. NUMERIC precision/scale and blob subtypes, nullability,
-single & composite primary keys):
+single & composite primary keys; `WITH TIME ZONE` columns are emitted as
+`timestamp(…, { withTimezone: true })` / `time(…, { withTimezone: true })`):
 
 ```ts
 import { introspectDatabase, generateDrizzleSchema } from '@fast-firebird/drizzle';

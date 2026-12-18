@@ -28,4 +28,4 @@ export {
   text,
   boolean,
 } from 'drizzle-orm/pg-core';
-export { timestamp, date, time, blob, blobText } from './columns.js';
+export { timestamp, date, time, blob, blobText, type FbTemporalConfig } from './columns.js';

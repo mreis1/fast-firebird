@@ -623,6 +623,12 @@ builder with a Firebird dialect (parameter binding, `FIRST/SKIP` pagination,
 `RETURNING`) and Firebird-correct date/time/blob column types. Nested
 `tx.transaction()` works via savepoints. 88 integration tests against FB 3/4/5/6.
 
+**`WITH TIME ZONE` columns** (FB4+): `timestamp(name, { withTimezone: true })`
+and `time(name, { withTimezone: true })` declare `timestamp/time with time
+zone` and read as `Date` (the instant); add `mode: 'zoned'` to read and write
+`ZonedDate` (needs the connection option `timeZones: 'zoned'`). Introspection
+emits the option. See [Drizzle guide](docs/guide/drizzle.md).
+
 **Relational queries**: flat `db.query.users.findMany()`/`findFirst()`
 (columns/where/orderBy/limit/offset) work — they compile to plain selects.
 Nested `with:` is rejected with guidance: it requires JSON aggregation

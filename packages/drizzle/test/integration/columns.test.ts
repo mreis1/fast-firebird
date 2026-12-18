@@ -100,9 +100,11 @@ describe.each(FB_SERVERS)('drizzle Firebird column types on FB $version', ({ por
 });
 
 /**
- * A timestamp() column mapped onto TIMESTAMP WITH TIME ZONE (introspection
- * maps TZ columns that way): a Date keeps its instant even when the app's and
- * the session's zones differ.
+ * A plain timestamp() column mapped onto TIMESTAMP WITH TIME ZONE (what
+ * introspection emitted before withTimezone existed): a single-row insert
+ * keeps the instant even when the app's and the session's zones differ.
+ * Declared columns use timestamp(name, { withTimezone: true }) — see
+ * tz-columns.test.ts.
  */
 describe.each(FB_SERVERS.filter((s) => s.version >= 4))('drizzle Date into TIMESTAMP WITH TIME ZONE on FB $version', ({ port, version }) => {
   const originalTz = process.env.TZ;
