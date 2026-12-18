@@ -512,7 +512,35 @@ Open, in order:
    class server errors (SQLSTATE 08xxx, database shutdown) now mark the wire
    broken, so `isAlive` is false and the pool discards the connection: without
    that, a server-killed connection failed twice before being replaced.
-   Feature candidates: exact numerics, query timeouts/cancel, skipping the ping
+4. Feature round, 2026-12-18 (four agents in parallel, each in a git worktree,
+   merged into fix/close-lifecycle; full suite green on FB3-6: core 1926
+   + 23 skipped, drizzle 119):
+   - DM-10 `numerics` ('number'|'safe'|'string') + a real `int64As`; Drizzle
+     numeric()/decimal() now exact strings (behavior change).
+   - DM-13 `dates` ('date'|'string'|'temporal'), 100µs, binds back exactly.
+     Temporal tests need `--harmony-temporal` on Node 22: skipped in CI.
+   - DM-11 AbortSignal cancel (op_cancel outside the op lock),
+     `statementTimeoutMs` (FB4+ server-side, FB3 emulated), `socketTimeoutMs`,
+     keepAlive, bounded `disconnect`/`pool.close`. Found and fixed a
+     response-stream desync: deferred-op errors were thrown instead of
+     dropped, and the cancel reset rode behind queued deferred ops.
+   - DM-19 pool `resetOnRelease` (ALTER SESSION RESET, FB4+; FB3 refused).
+   - DM-21 `sessionTimeZone` (DPB, 'auto' = process zone; FB3 ignores it).
+   - DM-22 Drizzle `withTimezone` / `mode: 'zoned'`; introspection emits it;
+     fixed multi-row inserts casting TZ values to naive timestamp.
+   - DM-15 shared snapshots: `atSnapshotNumber`, `getSnapshotNumber()`,
+     `readCommittedReadConsistency`, `pool.snapshot` / `pool.mapSnapshot`.
+     Fixed a half-written packet when TPB validation threw.
+   - DM-14 `authPlugins` allow-list (enforced client-side), crypt plugin
+     chosen from the server's list (ChaCha-only servers work), accepted
+     plugin remembered per host:port+user (`rememberAuthPlugin`, default on).
+   Open from this round: Drizzle multi-row insert omitting a column fails
+   ("Token unknown"); a borrower's SET TIME ZONE survives release unless
+   `resetOnRelease`; ChaCha as default crypt for a release that may change
+   defaults; executeBatch ignores statementTimeoutMs; audit other
+   "throw while writing a packet" paths.
+   Remaining candidates: DM-16 fbclient, DM-17 WASM, DM-18 diagnostics.
+   Earlier list: exact numerics, query timeouts/cancel, skipping the ping
    on recently used pool connections, string/Temporal dates, auth/crypt
    negotiation, shared snapshots, optional fbclient backend. (The WONT DO on
    #13 was about native *acceleration*; a backend is a separate question.)
@@ -540,6 +568,34 @@ Release note draft for the next release (behavior change, must carry a warning):
 > Set `validateAfterIdleMs: 0` for the previous behavior. Server errors of
 > SQLSTATE class 08 ("connection shutdown", "connection lost") and "database
 > shutdown" now mark the connection dead (`isAlive === false`).
+>
+> **New (all opt-in unless noted):**
+> - `numerics: 'number' | 'safe' | 'string'` for exact NUMERIC/DECIMAL;
+>   `int64As` now works. **Drizzle:** `numeric()`/`decimal()` return exact
+>   strings (`'1234.50'`); `drizzle(client, { numerics: 'number' })` restores
+>   the old values.
+> - `dates: 'date' | 'string' | 'temporal'`: full 1/10000 s precision.
+> - Cancel with `{ signal }` (`FirebirdCancelledError`); `statementTimeoutMs`
+>   (`FirebirdStatementTimeoutError`); `socketTimeoutMs`, `keepAlive`;
+>   `disconnect({ timeoutMs })`, `pool.close({ timeoutMs })`.
+> - Pool `resetOnRelease` (FB4+) and `Attachment.resetSession()`.
+> - `sessionTimeZone` (FB4+), `'auto'` = the app's zone.
+> - Drizzle `timestamp/time(name, { withTimezone: true, mode? })`.
+> - Shared snapshots (FB4+): `pool.mapSnapshot`, `pool.snapshot`,
+>   `tx.getSnapshotNumber()`, `atSnapshotNumber`,
+>   `isolation: 'readCommittedReadConsistency'`.
+> - `authPlugins` allow-list; `wireCryptPlugin` accepts an ordered list and is
+>   chosen from the server's list; the accepted auth plugin is remembered per
+>   host:port and user (on by default; `rememberAuthPlugin: false`).
+>
+> **Behavior changes to note:** `wireCrypt: 'enabled'` against a server with
+> `WireCrypt = Disabled` now connects unencrypted, as fbclient does (it used
+> to fail; `'required'` still fails). Drizzle numerics as above.
+>
+> **Fixes:** a late cancel could desync the response stream ("invalid
+> transaction handle" on a later query); an invalid transaction option left a
+> half-written packet that hung the next operation; Drizzle multi-row
+> inserts into WITH TIME ZONE columns shifted the instant.
 
 Release note: v0.2.0 was tagged before the package.json bump, so its publish
 run found "no new packages" and succeeded without publishing. npm is at 0.1.0.
