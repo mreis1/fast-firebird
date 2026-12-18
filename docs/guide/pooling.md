@@ -48,7 +48,10 @@ rather than an acquire timeout.
 
 `pool.close()` waits for the operation each borrowed connection has on the
 wire, then disconnects it. Anything a borrower issues afterwards is rejected,
-so drain your own work first if it must complete.
+so drain your own work first if it must complete. `pool.close({ timeoutMs })`
+bounds that wait: a connection still busy when it expires is closed hard and
+its running call rejects (see [Cancellation and
+timeouts](./queries#cancellation-and-timeouts)).
 
 ## Statement cache vs. DDL: `statementCache: 'clear-on-release'`
 

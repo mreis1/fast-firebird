@@ -371,9 +371,11 @@ export class Pool {
   /**
    * Close every connection and reject pending waiters. Borrowed connections
    * finish the operation currently on the wire; whatever their borrower issues
-   * next is rejected.
+   * next is rejected. `timeoutMs` bounds that wait per connection (see
+   * `Attachment.disconnect`): a connection still busy after it is closed
+   * hard, failing its running operation.
    */
-  async close(): Promise<void> {
+  async close(options?: { timeoutMs?: number }): Promise<void> {
     this.closed = true;
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
@@ -386,7 +388,7 @@ export class Pool {
     const all = [...this.idle.map((e) => e.conn), ...this.inUse];
     this.idle.length = 0;
     this.inUse.clear();
-    await Promise.all(all.map((c) => c.disconnect().catch(() => undefined)));
+    await Promise.all(all.map((c) => c.disconnect(options).catch(() => undefined)));
   }
 }
 

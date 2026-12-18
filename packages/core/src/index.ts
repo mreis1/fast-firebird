@@ -55,6 +55,8 @@ export {
   FirebirdConnectionError,
   FirebirdProtocolError,
   FirebirdBlobError,
+  FirebirdCancelledError,
+  FirebirdStatementTimeoutError,
 } from './api/errors.js';
 export type { FirebirdTranscodeAdapter, DecodeContext, EncodeContext } from './charset/decoder.js';
 export {

@@ -1,9 +1,21 @@
 import { Transport } from './transport.js';
 import { XdrWriter } from './xdr.js';
 import { IscArg, Op } from './constants.js';
-import { FirebirdError, type StatusVectorArg } from '../api/errors.js';
+import {
+  FirebirdCancelledError,
+  FirebirdError,
+  FirebirdStatementTimeoutError,
+  ISC_CANCELLED,
+  STATEMENT_TIMEOUT_CODES,
+  type StatusVectorArg,
+} from '../api/errors.js';
 import type { ConnectionTextCodec } from '../charset/decoder.js';
 import messageTable from './messages.json' with { type: 'json' };
+
+// fb_cancel_operation kinds (consts_pub.h).
+const FB_CANCEL_DISABLE = 1;
+const FB_CANCEL_ENABLE = 2;
+const FB_CANCEL_RAISE = 3;
 
 const MESSAGES = messageTable as Record<string, { m: string; s?: string }>;
 
@@ -219,10 +231,52 @@ export class WireConnection {
       tableSqlState ??= s;
     }
     const first = errors[0]!;
+    const ErrorClass =
+      first.code !== ISC_CANCELLED
+        ? FirebirdError
+        : errors.some((c) => STATEMENT_TIMEOUT_CODES.has(c.code))
+          ? FirebirdStatementTimeoutError
+          : FirebirdCancelledError;
     return {
-      error: new FirebirdError(lines.join('\n'), first.code, sqlState ?? tableSqlState, args),
+      error: new ErrorClass(lines.join('\n'), first.code, sqlState ?? tableSqlState, args),
       warnings: [],
     };
+  }
+
+  /**
+   * Ask the server to cancel the operation running on this attachment
+   * (op_cancel, fb_cancel_raise; protocol >= 12). Sent at once, straight to
+   * the transport, while another op is waiting for its response: it bypasses
+   * the op lock and the packet writer (which holds only complete deferred
+   * packets at that point, so nothing is torn). op_cancel has no response:
+   * the running op itself answers, with isc_cancelled. The server handles the
+   * packet out of band only when it arrives alone in a network packet with
+   * nothing else queued, hence a single 8-byte write.
+   */
+  sendCancel(): void {
+    if (!this.transport.isOpen) return;
+    const pkt = Buffer.allocUnsafe(8);
+    pkt.writeInt32BE(Op.cancel, 0);
+    pkt.writeInt32BE(FB_CANCEL_RAISE, 4);
+    try {
+      this.transport.write(pkt);
+    } catch {
+      // The transport failed meanwhile: the pending read rejects on its own.
+    }
+  }
+
+  /**
+   * Clear a cancel request that reached the server too late to stop its
+   * operation. A raise that arrives while nothing runs is dropped by the
+   * server ("nothing to cancel"), but one processed in the last moments of
+   * the call — after its final cancel check, before the call returns — stays
+   * as a flag on the attachment and fails the NEXT call with isc_cancelled.
+   * fb_cancel_disable clears that flag and fb_cancel_enable turns cancelling
+   * back on. Neither has a response, so both ride the next packet: no round
+   * trip. TCP order puts them after the raise.
+   */
+  queueCancelReset(): void {
+    this.writer.int32(Op.cancel).int32(FB_CANCEL_DISABLE).int32(Op.cancel).int32(FB_CANCEL_ENABLE);
   }
 
   close(): void {

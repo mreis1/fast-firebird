@@ -117,3 +117,89 @@ await db.query('select * from wide_rows', [], { fetchSize: 50 });
 Fetching is adaptive by default (batches sized from the described row width
 against a byte budget, ramping up across a scan). `fetchSize` — per connection
 or per query — is the ceiling on rows per fetch round trip.
+
+## Cancellation and timeouts
+
+Nothing in the driver waits forever unless you let it. Four independent
+controls cover the four ways a call can hang:
+
+| Problem | Control | Scope | Result |
+|---|---|---|---|
+| You no longer want the answer | `signal` (an `AbortSignal`) | per call | `FirebirdCancelledError`, connection usable |
+| A query runs too long | `statementTimeoutMs` | per connection, per call | `FirebirdStatementTimeoutError`, connection usable |
+| The server or network went silent | `socketTimeoutMs` (+ `keepAlive`) | per connection | `FirebirdConnectionError`, connection closed |
+| Closing waits for a runaway query | `disconnect({ timeoutMs })` / `pool.close({ timeoutMs })` | per close | socket closed after the timeout |
+
+### Cancel with an `AbortSignal`
+
+```ts
+const ac = new AbortController();
+setTimeout(() => ac.abort(), 2_000);
+
+try {
+  await db.query('select … very slow …', [], { signal: ac.signal });
+} catch (err) {
+  if (err instanceof FirebirdCancelledError) {
+    // err.gdsCode === 335544794 (isc_cancelled), err.cause === ac.signal.reason
+  }
+}
+await db.query('select 1 from rdb$database'); // the same connection keeps working
+```
+
+`signal` works on `query`, `queryOne`, `run`, `execute` and `queryStream`, on
+both `Attachment` and `Transaction`, and on prepared statements
+(`stmt.query(params, tx, { signal })`). `AbortSignal.timeout(ms)` gives a
+client-side deadline in one line.
+
+How it works: while the statement runs on the server, the driver sends
+`op_cancel` on the same socket. The packet skips the connection's operation
+queue (the statement's response is still awaited) and has no response of its
+own: the running statement answers with `isc_cancelled`. If the signal fires
+before the statement reaches the server (the call is queued behind another
+operation on the connection), nothing is sent and the call rejects as soon as
+its turn comes. For a stream, a signal that fires while your loop is busy
+stops it at the next fetch. For `query`/`run`/`execute` the implicit
+transaction is rolled back, even if the signal fired just after the
+statement finished. Inside an explicit transaction only the statement fails:
+the transaction stays open and usable.
+
+### Statement timeouts
+
+```ts
+const db = await connect({ …, statementTimeoutMs: 30_000 }); // default for every statement
+await db.query(reportSql, [], { statementTimeoutMs: 120_000 }); // per call; 0 = none
+```
+
+On Firebird 4 and later the server enforces it: the driver sends the timeout
+with each execute, at no extra cost. The error carries the secondary code
+335545129 "Statement level timeout expired". Firebird 3 has no such field,
+so the driver emulates it with a timer that sends `op_cancel`. The result is
+the same error class. The clock covers execute and every fetch of the
+cursor, so for a stream, time your code spends between rows counts too.
+`executeBatch` does not apply it.
+
+### Dead peers: `socketTimeoutMs` and `keepAlive`
+
+```ts
+const db = await connect({ …, socketTimeoutMs: 60_000, keepAlive: true });
+```
+
+`socketTimeoutMs` fails the connection when a response is awaited and no
+byte arrives for that long: the pending call rejects with
+`FirebirdConnectionError`, the socket is closed and `isAlive` turns `false`
+(a pool discards it). It only counts while a response is awaited, so an idle
+pooled connection never times out. A long query also sends nothing until it
+finishes, so set it above your slowest statement and bound queries with
+`statementTimeoutMs` instead. `keepAlive` turns on TCP keepalive probes
+(`keepAliveInitialDelayMs`, default the OS's), which lets the OS notice a
+vanished peer on otherwise idle connections. Both are off by default.
+
+### Bounded close
+
+`disconnect()` waits for the operation on the wire before detaching (the
+protocol is strictly request/response). With `disconnect({ timeoutMs })`
+that wait is bounded: when it expires the socket is closed, the running call
+rejects with "Connection closed", and the server, seeing the dropped
+connection, cancels the statement and rolls back the attachment's open work
+(the attachment disappears from `mon$attachments` within milliseconds). `pool.close({ timeoutMs })`
+applies the same bound to every connection.

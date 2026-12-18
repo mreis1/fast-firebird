@@ -70,6 +70,11 @@ export interface ExecutePiggyback {
   fetchSize?: number;
   /** Also request record counts (op_info_sql) in the same flush. */
   recordCounts?: boolean;
+  /**
+   * Statement timeout in ms (p_sqldata_timeout, protocol >= 16 / FB4+;
+   * ignored below). 0 = none.
+   */
+  timeoutMs?: number;
 }
 
 export interface ExecuteResult {
@@ -116,7 +121,7 @@ export async function executeStatement(
   if (useExecute2) {
     w.opaque(stmt.outputBlr).int32(0);
   }
-  if (wire.protocolVersion >= 16) w.int32(0); // p_sqldata_timeout
+  if (wire.protocolVersion >= 16) w.uint32(piggyback.timeoutMs ?? 0); // p_sqldata_timeout (ms)
   if (wire.protocolVersion >= 18) w.int32(0); // p_sqldata_cursor_flags
   if (wire.protocolVersion >= 19) w.int32(wire.inlineBlobSize); // p_sqldata_inline_blob_size
 
