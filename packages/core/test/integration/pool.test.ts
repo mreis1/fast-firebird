@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createDatabase, createPool, type Pool } from '../../src/index.js';
+import { connect, createDatabase, createPool, type Pool } from '../../src/index.js';
 import { FB_BASE, FB_SERVERS, HOOK_TIMEOUT, nextDatabasePath, dropDatabaseAt } from './env.js';
 
 const fb5 = FB_SERVERS.find((s) => s.version === 5)!;
@@ -110,6 +110,84 @@ describe('connection pool (Firebird 5)', () => {
     } finally {
       await p.close();
     }
+  });
+
+  describe('a connection the server killed while it sat in the pool', () => {
+    const kill = async (id: number) => {
+      const admin = await connect({ ...FB_BASE, port: fb5.port });
+      try {
+        await admin.execute('delete from mon$attachments where mon$attachment_id = ?', [id]);
+      } finally {
+        await admin.disconnect();
+      }
+    };
+    const connectionId = async (p: Pool) => {
+      const c = await p.acquire();
+      const [r] = await c.query<{ ID: number }>('select current_connection as id from rdb$database');
+      p.release(c);
+      return { c, id: r!.ID };
+    };
+
+    it('released just now (no ping): only the first query fails, then the pool replaces it', async () => {
+      const p = await createPool({ ...FB_BASE, port: fb5.port, max: 1 });
+      try {
+        const { c, id } = await connectionId(p);
+        await kill(id);
+        await expect(p.query('select 1 as v from rdb$database')).rejects.toMatchObject({ sqlState: '08003' });
+        expect(c.isAlive).toBe(false); // marked broken: not handed out again
+        expect(await p.query('select 2 as v from rdb$database')).toEqual([{ V: 2 }]);
+      } finally {
+        await p.close();
+      }
+    });
+
+    it('outside a pool: the attachment reports isAlive = false after "connection shutdown"', async () => {
+      const db = await connect({ ...FB_BASE, port: fb5.port });
+      try {
+        const [r] = await db.query<{ ID: number }>('select current_connection as id from rdb$database');
+        await kill(r!.ID);
+        await expect(db.query('select 1 from rdb$database')).rejects.toThrow(/connection shutdown/);
+        expect(db.isAlive).toBe(false);
+      } finally {
+        await db.disconnect().catch(() => undefined);
+      }
+    });
+
+    it('validateAfterIdleMs: 0 — the acquire ping catches it and nothing fails', async () => {
+      const p = await createPool({ ...FB_BASE, port: fb5.port, max: 1, validateAfterIdleMs: 0 });
+      try {
+        const { id } = await connectionId(p);
+        await kill(id);
+        expect(await p.query('select 3 as v from rdb$database')).toEqual([{ V: 3 }]);
+      } finally {
+        await p.close();
+      }
+    });
+
+    it('a busy pool skips the ping: one round trip per checkout less', async () => {
+      const p = await createPool({ ...FB_BASE, port: fb5.port, max: 1 });
+      try {
+        const c = await p.acquire();
+        await c.query('select 1 from rdb$database'); // warm the statement cache
+        p.release(c);
+        const before = c.wire.flushCount;
+        await p.use((conn) => conn.query('select 1 from rdb$database'));
+        const skipped = c.wire.flushCount - before;
+        const q = await createPool({ ...FB_BASE, port: fb5.port, max: 1, validateAfterIdleMs: 0 });
+        try {
+          const d = await q.acquire();
+          await d.query('select 1 from rdb$database');
+          q.release(d);
+          const before2 = d.wire.flushCount;
+          await q.use((conn) => conn.query('select 1 from rdb$database'));
+          expect(d.wire.flushCount - before2).toBe(skipped + 1);
+        } finally {
+          await q.close();
+        }
+      } finally {
+        await p.close();
+      }
+    });
   });
 
   it('map runs work across connections in order with bounded concurrency', async () => {

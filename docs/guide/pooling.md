@@ -20,6 +20,28 @@ checkouts hit the same hot statement set. The pool enforces `max` concurrency,
 validates connections with `op_ping` on borrow, evicts idle connections down
 to `min`, and times out `acquire` when saturated.
 
+### Validation on borrow
+
+A connection that came back to the pool less than `validateAfterIdleMs` ago
+(default `1000`) is handed out **without** the `op_ping`: its last operation
+just proved it alive, and a busy pool saves one round trip per checkout. Past
+that window the pool pings it first and replaces it if the ping fails.
+pgbouncer (`server_check_delay`) and HikariCP (alive-bypass window) work the
+same way.
+
+| Option | Effect |
+|---|---|
+| `validateAfterIdleMs: 1000` (default) | ping only connections idle for 1 s or more |
+| `validateAfterIdleMs: 0` | ping on every borrow (before 0.2.1) |
+| `validateOnAcquire: false` | never ping |
+
+The trade-off: a connection that dies inside the window (for example killed
+with `delete from mon$attachments`) is handed out, and its first query fails
+with SQLSTATE `08003` "connection shutdown". The driver then marks it dead
+(`isAlive` is `false`, also outside a pool), so the pool discards it at
+release and the next borrow gets a fresh one. Any server error with SQLSTATE
+class `08`, or "database shutdown", marks the connection dead the same way.
+
 If a borrowed connection dies, the pool discards it and opens a replacement
 for whoever is waiting. If that fails, the waiter gets the connection error
 rather than an acquire timeout.

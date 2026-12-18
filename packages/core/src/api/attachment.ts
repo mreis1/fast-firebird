@@ -433,7 +433,7 @@ export class Attachment {
 
   /** True while the connection is usable (socket open, not detached). */
   get isAlive(): boolean {
-    return !this.detached && this.wire.transport.isOpen;
+    return !this.detached && this.wire.transport.isOpen && !this.wire.broken;
   }
 
   /** Cheap liveness check via op_ping (one round trip). */

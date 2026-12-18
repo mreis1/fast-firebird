@@ -507,7 +507,12 @@ Open, in order:
    expressions (described without a zone). Follow-ups: a `sessionTimeZone`
    option (isc_dpb_session_time_zone); Drizzle introspects TZ columns as
    naive `timestamp()`.
-3. Feature candidates: exact numerics, query timeouts/cancel, skipping the ping
+3. DM-12 DONE 2026-12-18: the pool skips the borrow ping for connections
+   released less than `validateAfterIdleMs` (default 1000) ago. Connection-
+   class server errors (SQLSTATE 08xxx, database shutdown) now mark the wire
+   broken, so `isAlive` is false and the pool discards the connection: without
+   that, a server-killed connection failed twice before being replaced.
+   Feature candidates: exact numerics, query timeouts/cancel, skipping the ping
    on recently used pool connections, string/Temporal dates, auth/crypt
    negotiation, shared snapshots, optional fbclient backend. (The WONT DO on
    #13 was about native *acceleration*; a backend is a separate question.)
@@ -529,6 +534,12 @@ Release note draft for the next release (behavior change, must carry a warning):
 > compatibility switch. Naive TIMESTAMP/DATE/TIME, reads and FB3 are not
 > affected. Also: executeBatch now stores a region-zone `ZonedDate` into TIME
 > WITH TIME ZONE exactly as execute does.
+>
+> **Pool:** a connection released less than `validateAfterIdleMs` ago (default
+> 1000ms) is borrowed without an `op_ping`, one round trip less per checkout.
+> Set `validateAfterIdleMs: 0` for the previous behavior. Server errors of
+> SQLSTATE class 08 ("connection shutdown", "connection lost") and "database
+> shutdown" now mark the connection dead (`isAlive === false`).
 
 Release note: v0.2.0 was tagged before the package.json bump, so its publish
 run found "no new packages" and succeeded without publishing. npm is at 0.1.0.

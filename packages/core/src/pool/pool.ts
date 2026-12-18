@@ -17,6 +17,16 @@ export interface PoolOptions extends ConnectInput {
   /** op_ping each connection on acquire; discard & replace if it fails. Default true. */
   validateOnAcquire?: boolean;
   /**
+   * Skip that ping when the connection came back to the pool less than this
+   * many ms ago: a connection in steady use was just proven alive by its last
+   * operation, so busy pools save one round trip per checkout. A connection
+   * that dropped in that window fails its first operation instead of being
+   * replaced at acquire. `0` pings on every acquire. Default 1000ms.
+   * (pgbouncer's `server_check_delay` and HikariCP's alive-bypass window work
+   * the same way.)
+   */
+  validateAfterIdleMs?: number;
+  /**
    * What happens to a connection's statement cache when it returns to the
    * pool:
    *  - `'keep'` (default): cached prepared statements survive checkouts —
@@ -72,6 +82,7 @@ export class Pool {
   private readonly acquireTimeoutMs: number;
   private readonly idleTimeoutMs: number;
   private readonly validateOnAcquire: boolean;
+  private readonly validateAfterIdleMs: number;
   private readonly statementCacheMode: 'keep' | 'clear-on-release';
   private pendingCreates = 0;
   /** The subset of `pendingCreates` started on behalf of queued waiters. */
@@ -85,6 +96,7 @@ export class Pool {
     this.acquireTimeoutMs = options.acquireTimeoutMs ?? 30_000;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 60_000;
     this.validateOnAcquire = options.validateOnAcquire ?? true;
+    this.validateAfterIdleMs = Math.max(0, options.validateAfterIdleMs ?? 1000);
     this.statementCacheMode = options.statementCache ?? 'keep';
   }
 
@@ -200,7 +212,7 @@ export class Pool {
         void entry.conn.disconnect().catch(() => undefined);
         continue;
       }
-      if (this.validateOnAcquire) {
+      if (this.validateOnAcquire && Date.now() - entry.since >= this.validateAfterIdleMs) {
         try {
           await entry.conn.ping();
         } catch {

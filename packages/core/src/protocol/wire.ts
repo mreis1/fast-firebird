@@ -38,6 +38,14 @@ export class WireConnection {
    * per plans/performance.md; tests assert budgets against it.
    */
   flushCount = 0;
+  /**
+   * Set when the server answered with a connection-class error (SQLSTATE
+   * 08xxx, e.g. "connection shutdown" after `delete from mon$attachments`, or
+   * "database shutdown"): the attachment is gone even though the socket may
+   * still be open. `Attachment.isAlive` reads it, so a pool discards the
+   * connection at release instead of handing it out again.
+   */
+  broken = false;
   /** Deferred (lazy-send) operations whose responses are pending, FIFO. */
   private deferredResponses = 0;
   /**
@@ -136,7 +144,10 @@ export class WireConnection {
     const oid = Buffer.from(await this.transport.read(8));
     const data = Buffer.from(await this.readOpaque());
     const { error, warnings } = await this.readStatusVector();
-    if (error) throw error;
+    if (error) {
+      if (isConnectionLost(error)) this.broken = true;
+      throw error;
+    }
     return { handle, oid, data, warnings };
   }
 
@@ -217,4 +228,18 @@ export class WireConnection {
   close(): void {
     this.transport.close();
   }
+}
+
+/**
+ * Codes after which the attachment is gone, wherever they sit in the vector:
+ * isc_att_shutdown "connection shutdown" (08003), isc_lost_db_connection
+ * (08006), and isc_shutdown "database @1 shutdown" (HY000, but attachments
+ * are killed).
+ */
+const LOST_CODES = new Set([335544856, 335544741, 335544528]);
+
+/** A server error after which the attachment is unusable (SQLSTATE class 08, as JDBC pools treat it). */
+export function isConnectionLost(err: FirebirdError): boolean {
+  if (err.sqlState?.startsWith('08')) return true;
+  return err.statusVector.some((a) => a.type === 'gds' && LOST_CODES.has(a.value as number));
 }
