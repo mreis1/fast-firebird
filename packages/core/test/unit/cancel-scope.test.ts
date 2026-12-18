@@ -24,11 +24,22 @@ describe('op_cancel packets', () => {
     expect(wire.writer.length).toBe(0); // the packet writer is untouched
   });
 
-  it('queueCancelReset queues disable + enable on the writer (rides the next packet)', () => {
+  it('queueCancelReset leads the next packet, ahead of deferred ops already queued', () => {
     const { wire, writes } = fakeWire();
+    // A deferred op written during the cancelled section (e.g. the cursor's
+    // DSQL_close): a stale cancel flag would hit it if the reset came after.
+    wire.writer.int32(67).int32(4).int32(1);
     wire.queueCancelReset();
-    expect(writes).toEqual([]);
-    expect(wire.writer.finish()).toEqual(Buffer.from([0, 0, 0, 91, 0, 0, 0, 1, 0, 0, 0, 91, 0, 0, 0, 2]));
+    expect(writes).toEqual([]); // no packet of its own: no round trip
+    wire.writer.int32(31).int32(1); // the next op (op_rollback)
+    wire.flush();
+    expect(writes).toEqual([
+      Buffer.from([0, 0, 0, 91, 0, 0, 0, 1, 0, 0, 0, 91, 0, 0, 0, 2, 0, 0, 0, 67, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 31, 0, 0, 0, 1]),
+    ]);
+    // Only once.
+    wire.writer.int32(29);
+    wire.flush();
+    expect(writes[1]).toEqual(Buffer.from([0, 0, 0, 29]));
   });
 
   it('sendCancel on a closed transport does nothing', () => {
@@ -53,7 +64,9 @@ describe('CancelScope', () => {
     expect(err).toBeInstanceOf(FirebirdCancelledError);
     expect((err as Error).cause).toEqual(new Error('stop'));
     expect(writes).toHaveLength(1);
-    expect(wire.writer.length).toBe(16); // reset queued for the next packet
+    wire.writer.int32(31);
+    wire.flush(); // the reset rides the next packet, at its head
+    expect(writes[1]!.subarray(0, 16)).toEqual(Buffer.from([0, 0, 0, 91, 0, 0, 0, 1, 0, 0, 0, 91, 0, 0, 0, 2]));
     scope.dispose();
   });
 
@@ -67,7 +80,9 @@ describe('CancelScope', () => {
     await expect(scope.run(fn)).rejects.toBeInstanceOf(FirebirdCancelledError);
     expect(fn).not.toHaveBeenCalled();
     expect(writes).toHaveLength(0);
-    expect(wire.writer.length).toBe(0);
+    wire.writer.int32(31);
+    wire.flush(); // no reset queued
+    expect(writes).toEqual([Buffer.from([0, 0, 0, 31])]);
     scope.dispose();
   });
 

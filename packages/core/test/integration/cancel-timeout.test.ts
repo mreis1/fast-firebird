@@ -8,6 +8,8 @@ import {
   type Attachment,
 } from '../../src/index.js';
 import { FB_BASE, FB_SERVERS, HOOK_TIMEOUT } from './env.js';
+import { freeStatement } from '../../src/protocol/statement.js';
+import { FreeStatement } from '../../src/protocol/constants.js';
 
 /** Runs for minutes unless cancelled (no table access, no DDL). */
 const ENDLESS = `execute block returns (n integer) as
@@ -170,13 +172,30 @@ describe.each(FB_SERVERS)('cancellation and timeouts on Firebird $version', ({ p
       expect(await t.query('select 7 as seven from rdb$database')).toEqual([{ SEVEN: 7 }]);
       // The abort/complete race through the public API: whichever wins, the
       // next statement is never hit by a stale cancel.
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 200; i++) {
         const ac = new AbortController();
         const p = t.query('select 8 as eight from rdb$database', [], { signal: ac.signal });
-        setTimeout(() => ac.abort(), i % 5);
+        if (i % 3 === 0) queueMicrotask(() => ac.abort());
+        else if (i % 3 === 1) setImmediate(() => ac.abort());
+        else setTimeout(() => ac.abort(), i % 4);
         await p.catch((e: unknown) => expect(e).toBeInstanceOf(FirebirdCancelledError));
         expect(await t.query('select 9 as nine from rdb$database')).toEqual([{ NINE: 9 }]);
       }
+    } finally {
+      await t.disconnect();
+    }
+  });
+
+  it('a deferred op that fails never desynchronizes the response stream', async () => {
+    // Deterministic form of the abort race above: a stale cancel used to fail
+    // the cursor's deferred DSQL_close, and that deferred error was thrown at
+    // the NEXT operation, whose own response was then read by the one after.
+    const t = await connect({ ...FB_BASE, port });
+    try {
+      freeStatement(t.wire, 0xfff0, FreeStatement.DSQL_drop); // bogus handle → error response
+      expect(await t.query('select 10 as ten from rdb$database')).toEqual([{ TEN: 10 }]);
+      expect(await t.query('select 11 as eleven from rdb$database')).toEqual([{ ELEVEN: 11 }]);
+      expect(t.isAlive).toBe(true);
     } finally {
       await t.disconnect();
     }

@@ -16,6 +16,8 @@ import messageTable from './messages.json' with { type: 'json' };
 const FB_CANCEL_DISABLE = 1;
 const FB_CANCEL_ENABLE = 2;
 const FB_CANCEL_RAISE = 3;
+/** op_cancel(fb_cancel_disable) + op_cancel(fb_cancel_enable). */
+const CANCEL_RESET = Buffer.from([0, 0, 0, 91, 0, 0, 0, FB_CANCEL_DISABLE, 0, 0, 0, 91, 0, 0, 0, FB_CANCEL_ENABLE]);
 
 const MESSAGES = messageTable as Record<string, { m: string; s?: string }>;
 
@@ -60,6 +62,8 @@ export class WireConnection {
   broken = false;
   /** Deferred (lazy-send) operations whose responses are pending, FIFO. */
   private deferredResponses = 0;
+  /** A cancel reset must lead the next packet (see queueCancelReset). */
+  private cancelResetPending = false;
   /**
    * Max blob size (bytes) the server may inline with row data — written into
    * every op_execute at protocol ≥ 19. 0 = disabled.
@@ -83,7 +87,13 @@ export class WireConnection {
   flush(): void {
     if (this.writer.length === 0) return;
     this.flushCount++;
-    this.transport.write(this.writer.finish());
+    const packet = this.writer.finish();
+    if (this.cancelResetPending) {
+      this.cancelResetPending = false;
+      this.transport.write(Buffer.concat([CANCEL_RESET, packet]));
+      return;
+    }
+    this.transport.write(packet);
   }
 
   /** Note one deferred op written (response consumed later, FIFO). */
@@ -124,7 +134,14 @@ export class WireConnection {
       if (op === Op.dummy) continue;
       if (op === Op.response && this.deferredResponses > 0) {
         this.deferredResponses--;
-        await this.parseResponseBody(); // errors from deferred ops are dropped by design
+        // A deferred op's error is dropped by design — and must NOT be
+        // thrown: the caller is waiting for its OWN response, which is still
+        // unread behind this one. Throwing here used to hand the deferred
+        // error to the wrong operation and leave its real response in the
+        // stream for the next one (a one-response desync: e.g. a commit's
+        // response read as the next transaction's handle). Connection-lost
+        // errors still mark the wire broken.
+        await this.readResponseBody();
         continue;
       }
       if (op === Op.inline_blob) {
@@ -152,15 +169,19 @@ export class WireConnection {
   }
 
   async parseResponseBody(): Promise<GenericResponse> {
+    const { response, error } = await this.readResponseBody();
+    if (error) throw error;
+    return response;
+  }
+
+  /** Read a whole op_response body; a server error is returned, not thrown. */
+  private async readResponseBody(): Promise<{ response: GenericResponse; error: FirebirdError | null }> {
     const handle = await this.readInt32();
     const oid = Buffer.from(await this.transport.read(8));
     const data = Buffer.from(await this.readOpaque());
     const { error, warnings } = await this.readStatusVector();
-    if (error) {
-      if (isConnectionLost(error)) this.broken = true;
-      throw error;
-    }
-    return { handle, oid, data, warnings };
+    if (error && isConnectionLost(error)) this.broken = true;
+    return { response: { handle, oid, data, warnings }, error };
   }
 
   /** Decode the status vector; returns an Error if it carries one. */
@@ -274,9 +295,14 @@ export class WireConnection {
    * fb_cancel_disable clears that flag and fb_cancel_enable turns cancelling
    * back on. Neither has a response, so both ride the next packet: no round
    * trip. TCP order puts them after the raise.
+   *
+   * They go at the HEAD of that packet, ahead of anything already queued:
+   * deferred ops written during the cancelled section (the cursor's
+   * DSQL_close, a statement drop) are server calls too, and a stale flag
+   * would cancel the first of them.
    */
   queueCancelReset(): void {
-    this.writer.int32(Op.cancel).int32(FB_CANCEL_DISABLE).int32(Op.cancel).int32(FB_CANCEL_ENABLE);
+    this.cancelResetPending = true;
   }
 
   close(): void {
