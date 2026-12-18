@@ -46,9 +46,21 @@ describe.each(FB45)('ChaCha wire crypt on Firebird $version', ({ port }) => {
 
 describe('ChaCha unavailable on Firebird 3', () => {
   const fb3 = FB_SERVERS.find((s) => s.version === 3)!;
-  it('reports a clear error rather than hanging or corrupting', async () => {
-    const err = await connect({ ...FB_BASE, port: fb3.port, wireCryptPlugin: 'ChaCha' }).catch((e) => e);
-    expect(String(err.message)).toMatch(/did not advertise a ChaCha IV|Arc4/);
+  it("wireCryptPlugin: 'ChaCha' degrades to Arc4, which the server lists (documented single-name fallback)", async () => {
+    const db = await connect({ ...FB_BASE, port: fb3.port, wireCryptPlugin: 'ChaCha' });
+    try {
+      expect(db.wireCryptPlugin).toBe('Arc4');
+      expect(db.wireEncrypted).toBe(true);
+    } finally {
+      await db.disconnect();
+    }
+  });
+
+  it('an exact ChaCha-only list with wireCrypt required reports a clear error rather than hanging or corrupting', async () => {
+    const err = await connect({ ...FB_BASE, port: fb3.port, wireCryptPlugin: ['ChaCha'], wireCrypt: 'required' }).catch(
+      (e) => e,
+    );
+    expect(String(err.message)).toMatch(/offers wire-crypt plugins \[Arc4\]/);
   });
 
   it('Arc4 still works on FB3', async () => {

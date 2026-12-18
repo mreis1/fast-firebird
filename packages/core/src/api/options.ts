@@ -2,6 +2,12 @@ import type { FirebirdTranscodeAdapter } from '../charset/decoder.js';
 import type { CharsetPage } from '../charset/pages.js';
 import type { TransactionOptions } from '../protocol/transaction.js';
 import { WireCryptLevel } from '../protocol/constants.js';
+import {
+  resolveAuthPlugins,
+  resolveWireCryptPlugins,
+  type AuthPluginName,
+  type WireCryptPluginName,
+} from '../protocol/negotiate.js';
 
 export type WireCryptOption = 'enabled' | 'disabled' | 'required';
 
@@ -111,9 +117,39 @@ export interface FirebirdConnectionOptions {
   wireCrypt?: WireCryptOption;
   /** zlib wire compression (server needs WireCompression=true). Default off. */
   wireCompression?: boolean;
-  /** Wire-crypt cipher: 'Arc4' (default), 'ChaCha' or 'ChaCha64' (FB4+). */
-  wireCryptPlugin?: 'Arc4' | 'ChaCha' | 'ChaCha64';
-  authPlugin?: 'Srp256' | 'Srp' | 'Legacy_Auth' | 'auto';
+  /**
+   * Wire-crypt cipher choice, matched against the plugins the server lists
+   * after authentication (the first acceptable one wins):
+   *  - unset: `['Arc4', 'ChaCha64', 'ChaCha']` — Arc4 when the server offers
+   *    it (as in earlier releases), else ChaCha64/ChaCha (FB4+);
+   *  - one name: that plugin, falling back to Arc4 if the server lacks it;
+   *  - an array: exactly those plugins, in that order (e.g.
+   *    `['ChaCha64', 'ChaCha']` never settles for Arc4).
+   */
+  wireCryptPlugin?: WireCryptPluginName | WireCryptPluginName[];
+  /**
+   * Put this auth plugin first (the client sends its data up front). Alone,
+   * `'Legacy_Auth'` means Legacy_Auth only. `'auto'` = default order.
+   */
+  authPlugin?: AuthPluginName | 'auto';
+  /**
+   * Ordered allow-list of auth plugins. Default `['Srp256', 'Srp',
+   * 'Legacy_Auth']` (fbclient's default AuthClient). Plugins left out are
+   * never used — even if the server asks for them (a server always appends
+   * its last AuthServer plugin to the negotiation, so this is enforced
+   * client-side). `['Srp256', 'Srp']` excludes the DES-based Legacy_Auth.
+   */
+  authPlugins?: AuthPluginName[];
+  /**
+   * Remember, per host:port and user, the auth plugin the server accepted,
+   * and offer it first next time — saving the round trips spent on a plugin
+   * the server then declines (e.g. a legacy-only account that fails Srp256
+   * and Srp before Legacy_Auth). Only reorders within `authPlugins`, never
+   * overrides an explicit `authPlugin`; if a remembered plugin stops working
+   * the driver forgets it and retries once with the default order.
+   * Default true.
+   */
+  rememberAuthPlugin?: boolean;
 
   blobAsText?: boolean;
   /**
@@ -237,8 +273,10 @@ export interface ResolvedOptions {
   connectTimeoutMs: number;
   wireCrypt: WireCryptLevel;
   wireCompression: boolean;
-  wireCryptPlugin: string | undefined;
+  wireCryptPlugin: WireCryptPluginName | WireCryptPluginName[] | undefined;
   authPlugin: string | undefined;
+  authPlugins: AuthPluginName[] | undefined;
+  rememberAuthPlugin: boolean;
   blobAsText: boolean;
   blobs: BlobsOption;
   blobReadAhead: ResolvedReadAhead | null;
@@ -266,6 +304,9 @@ const WIRE_CRYPT_MAP: Record<WireCryptOption, WireCryptLevel> = {
 
 /** Normalizes user options (incl. legacy aliases) into internal options. */
 export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAliases): ResolvedOptions {
+  // Fail fast on unknown plugin names (the handshake re-resolves the lists).
+  resolveAuthPlugins(raw.authPlugin ?? raw.pluginName, raw.authPlugins);
+  resolveWireCryptPlugins(raw.wireCryptPlugin);
   const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
   return {
     host: raw.host ?? '127.0.0.1',
@@ -284,6 +325,8 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     wireCompression: raw.wireCompression ?? false,
     wireCryptPlugin: raw.wireCryptPlugin,
     authPlugin: raw.authPlugin === 'auto' ? undefined : (raw.authPlugin ?? (raw.pluginName as string | undefined)),
+    authPlugins: raw.authPlugins,
+    rememberAuthPlugin: raw.rememberAuthPlugin ?? true,
     blobAsText: raw.blobAsText ?? false,
     blobs: raw.blobs ?? 'eager',
     blobReadAhead: resolveReadAhead(raw.blobReadAhead),

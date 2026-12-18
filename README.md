@@ -808,11 +808,20 @@ canary test watches for the arrival of upstream JSON support.
 
 ## Authentication, encryption & compression
 
-`wireCrypt` is `'enabled'` by default (Arc4 negotiated; `'required'` /
-`'disabled'` available). ChaCha/ChaCha64 are negotiated on FB4+ via
-`wireCryptPlugin`. `wireCompression` (zlib) is off by default and requires
+`wireCrypt` is `'enabled'` by default (`'required'` / `'disabled'`
+available). `wireCompression` (zlib) is off by default and requires
 `WireCompression = true` on the server; when both are on, the wire is
 compressed then encrypted, matching fbclient.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `wireCrypt` | `'enabled'` | Encrypt when the server offers it; `'required'` fails otherwise, `'disabled'` never encrypts. |
+| `wireCryptPlugin` | `['Arc4', 'ChaCha64', 'ChaCha']` | Cipher preference matched against the list the server sends; one name falls back to Arc4, an array is exact (`['ChaCha64', 'ChaCha']` on FB4+). |
+| `authPlugins` | `['Srp256', 'Srp', 'Legacy_Auth']` | Ordered auth allow-list; `['Srp256', 'Srp']` excludes Legacy_Auth (enforced client-side, even when the server asks for it). |
+| `authPlugin` | — | Put one plugin first; alone, `'Legacy_Auth'` = Legacy_Auth only. |
+| `rememberAuthPlugin` | `true` | Offer the plugin the server accepted last time (per host:port + user) first; saves a round trip when the server declines the first one. |
+
+See the [security guide](docs/guide/security.md) for the negotiation details.
 
 For migrating from legacy setups (`AuthServer = Legacy_Auth`):
 

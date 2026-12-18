@@ -51,6 +51,13 @@ export {
 } from './api/batch.js';
 export type { FirebirdConnectionOptions, LegacyOptionAliases, WireCryptOption, BlobMode, BlobColumnModes, BlobsOption, BlobReadAheadOption } from './api/options.js';
 export {
+  clearAuthPluginMemory,
+  DEFAULT_AUTH_PLUGINS,
+  DEFAULT_WIRE_CRYPT_PLUGINS,
+  type AuthPluginName,
+  type WireCryptPluginName,
+} from './protocol/negotiate.js';
+export {
   FirebirdError,
   FirebirdAuthError,
   FirebirdConnectionError,
