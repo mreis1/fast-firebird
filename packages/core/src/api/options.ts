@@ -3,6 +3,7 @@ import type { CharsetPage } from '../charset/pages.js';
 import type { TransactionOptions } from '../protocol/transaction.js';
 import { WireCryptLevel } from '../protocol/constants.js';
 import type { NumericsMode } from '../types/numeric.js';
+import { requireTemporal, type DatesMode } from '../types/date-modes.js';
 import { FirebirdError } from './errors.js';
 
 export type WireCryptOption = 'enabled' | 'disabled' | 'required';
@@ -209,6 +210,22 @@ export interface FirebirdConnectionOptions {
    */
   numerics?: NumericsMode;
 
+  /**
+   * How DATE / TIME / TIMESTAMP (and WITH TIME ZONE) columns decode:
+   * - 'date' (default): JS `Date` (milliseconds; naive types as local
+   *   wall-clock; zoned types per `timeZones`).
+   * - 'string': exact text in the server's own `cast(… as varchar)` format,
+   *   full 1/10000 s precision: `'2026-12-18'`, `'10:00:00.1234'`,
+   *   `'2026-12-18 10:00:00.1234'`, zoned types add the zone:
+   *   `'2026-12-18 10:00:00.1234 Europe/Lisbon'`.
+   * - 'temporal': `Temporal.PlainDate` / `PlainTime` / `PlainDateTime`;
+   *   zoned types → `Temporal.ZonedDateTime`. Needs `globalThis.Temporal`
+   *   (native or a polyfill you install); connect throws if it is missing.
+   * All three bind back as parameters at full precision. Overridable per
+   * query (`QueryOptions.dates`). `timeZones` applies to 'date' mode only.
+   */
+  dates?: DatesMode;
+
   charsetNoneEncoding?: string;
   transcodeAdapter?: FirebirdTranscodeAdapter;
   charsetOverrides?: Record<string, string>;
@@ -275,6 +292,7 @@ export interface ResolvedOptions {
   timeZones: 'instant' | 'zoned';
   int64As: 'auto' | 'bigint' | 'number';
   numerics: NumericsMode;
+  dates: DatesMode;
   blobWriteChunkSize: number;
   blobReadChunkSize: number;
   fetchSize: number;
@@ -292,7 +310,15 @@ const WIRE_CRYPT_MAP: Record<WireCryptOption, WireCryptLevel> = {
   required: WireCryptLevel.required,
 };
 
-const NUMERICS_MODES = ['number', 'safe', 'string'] as const;
+export const NUMERICS_MODES = ['number', 'safe', 'string'] as const;
+export const DATES_MODES = ['date', 'string', 'temporal'] as const;
+
+/** Validate `dates`; 'temporal' needs the Temporal API right now. @internal */
+export function resolveDatesMode(value: DatesMode | undefined): DatesMode {
+  const mode = oneOf('dates', value, DATES_MODES, 'date');
+  if (mode === 'temporal') requireTemporal();
+  return mode;
+}
 
 /** Validate an enumerated option (undefined → default). @internal */
 export function oneOf<T extends string>(name: string, value: T | undefined, allowed: readonly T[], fallback: T): T {
@@ -333,6 +359,7 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     timeZones: oneOf('timeZones', raw.timeZones, ['instant', 'zoned'] as const, 'instant'),
     int64As: oneOf('int64As', raw.int64As, ['auto', 'bigint', 'number'] as const, 'auto'),
     numerics: oneOf('numerics', raw.numerics, NUMERICS_MODES, 'number'),
+    dates: resolveDatesMode(raw.dates),
     // Wire maximum by default — blob throughput is round-trip-bound.
     blobWriteChunkSize: clamp(raw.blobWriteChunkSize ?? raw.blobChunkSize ?? 65_535, 1, 65_535),
     blobReadChunkSize: clamp(raw.blobReadChunkSize ?? 65_535, 1, 65_535),

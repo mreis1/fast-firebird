@@ -54,6 +54,10 @@ Before this option, `numeric()` returned `String()` of the core driver's lossy
 To keep the old values, pass `drizzle(client, { numerics: 'number' })`.
 :::
 
+`timestamp()`, `date()` and `time()` are typed `Date`, so the adapter reads
+them as `Date` even when the connection uses
+[`dates: 'string'` or `'temporal'`](./types#dates-as-exact-strings-or-temporal-values).
+
 ## Relational queries
 
 Flat `db.query.users.findMany()`/`findFirst()`

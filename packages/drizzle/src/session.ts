@@ -88,7 +88,9 @@ export class FirebirdPreparedQuery<T extends PreparedQueryConfig> extends PgPrep
     }
     // Exact NUMERIC/DECIMAL strings, as drizzle's numeric() expects (pg
     // returns NUMERIC as text): its 'number'/'bigint' modes convert from there.
-    const r = await this.runner.run(this.query.sql, params as never[], { rowMode: 'array', numerics: this.numerics });
+    // Dates stay JS Dates whatever the connection's `dates` mode: the
+    // timestamp()/date()/time() columns are typed Date.
+    const r = await this.runner.run(this.query.sql, params as never[], { rowMode: 'array', numerics: this.numerics, dates: 'date' });
     const rows = r.rows as unknown as unknown[][];
     return (
       customResultMapper ? customResultMapper(rows) : rows.map((row) => mapResultRow(fields!, row, this.joinsNotNullableMap))

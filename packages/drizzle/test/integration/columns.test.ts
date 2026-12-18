@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq, sql, sum } from 'drizzle-orm';
-import type { Attachment } from '@fast-firebird/core';
+import { connect, type Attachment } from '@fast-firebird/core';
 import {
   drizzle,
   firebirdTable,
@@ -16,7 +16,7 @@ import {
   blobText,
   type FirebirdDatabase,
 } from '../../src/index.js';
-import { FB_SERVERS, HOOK_TIMEOUT, ddl, freshDb } from './env.js';
+import { FB_BASE, FB_SERVERS, HOOK_TIMEOUT, ddl, freshDb } from './env.js';
 
 describe.each(FB_SERVERS)('drizzle Firebird column types on FB $version', ({ port, version }) => {
   let att: Attachment;
@@ -119,6 +119,18 @@ describe.each(FB_SERVERS)('drizzle Firebird column types on FB $version', ({ por
     const legacy = drizzle(att, { numerics: 'number' });
     const [l] = await legacy.select({ big: money.big }).from(money);
     expect(l!.big).toBe(String(-12345678901234567.89));
+  });
+
+  it("timestamp()/date()/time() stay Dates on a connection using dates: 'string'", async () => {
+    const strAtt = await connect({ ...FB_BASE, port, database: att.options.database, dates: 'string' });
+    try {
+      const orm = drizzle(strAtt);
+      const [r] = await orm.select({ born: rows.born, created: rows.created }).from(rows).where(eq(rows.id, 1));
+      expect(r!.born).toBeInstanceOf(Date);
+      expect(r!.created).toBeInstanceOf(Date);
+    } finally {
+      await strAtt.disconnect();
+    }
   });
 
   it('reports the correct Firebird SQL types', () => {

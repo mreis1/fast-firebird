@@ -12,6 +12,7 @@ import { nextFetchCount } from '../protocol/fetch-plan.js';
 import { readBlobs, writeBlob, writeBlobStream } from '../protocol/blob.js';
 import { BlobRef, DecFloatVal, makeColumnReader, type ColumnReader, type ParamValue, type ValueModes } from '../protocol/msgcodec.js';
 import type { NumericsMode } from '../types/numeric.js';
+import { temporalKind, temporalParam, type DatesMode } from '../types/date-modes.js';
 import { encodeDecFloat } from '../types/decfloat.js';
 import { ZonedDate } from '../types/zoned-date.js';
 import { resolveTextCodec, type TextCodec, type TextCodecOptions } from '../charset/decoder.js';
@@ -24,7 +25,7 @@ import { FirebirdError } from './errors.js';
 import { normalizeParams, type QueryParams } from './named-params.js';
 import type { SqlVarDesc } from '../protocol/info.js';
 import type { WireConnection } from '../protocol/wire.js';
-import { oneOf, resolveReadAhead, type BlobMode, type BlobReadAheadOption, type BlobsOption, type ResolvedOptions, type ResolvedReadAhead } from './options.js';
+import { NUMERICS_MODES, oneOf, resolveDatesMode, resolveReadAhead, type BlobMode, type BlobReadAheadOption, type BlobsOption, type ResolvedOptions, type ResolvedReadAhead } from './options.js';
 
 export type Row = Record<string, unknown>;
 
@@ -103,6 +104,11 @@ export interface QueryOptions {
    * connection-level `numerics` ('number' | 'safe' | 'string').
    */
   numerics?: NumericsMode;
+  /**
+   * Date/time decoding for THIS statement, overriding the connection-level
+   * `dates` ('date' | 'string' | 'temporal').
+   */
+  dates?: DatesMode;
 }
 
 /** A network-op serializer (Attachment.withLock). */
@@ -368,7 +374,7 @@ class RowMapper {
 
 /** The connection's value modes (column readers are built with these). */
 function connectionModes(opts: ResolvedOptions): ValueModes {
-  return { int64As: opts.int64As, numerics: opts.numerics, timeZones: opts.timeZones };
+  return { int64As: opts.int64As, numerics: opts.numerics, timeZones: opts.timeZones, dates: opts.dates };
 }
 
 /** Prepare a statement and attach its per-column text codecs. */
@@ -391,9 +397,16 @@ export async function prepareInfo(ctx: SessionContext, txHandle: number, sql: st
  */
 function readersFor(ctx: SessionContext, info: PreparedStatementInfo, run: RunContext): ColumnReader[] {
   const q = run.query;
-  if (q.numerics === undefined || q.numerics === ctx.opts.numerics) return info.columnReaders;
-  const modes: ValueModes = { ...connectionModes(ctx.opts), numerics: oneOf('numerics', q.numerics, ['number', 'safe', 'string'], 'number') };
-  const key = `${modes.numerics}`;
+  const { opts } = ctx;
+  const sameNumerics = q.numerics === undefined || q.numerics === opts.numerics;
+  const sameDates = q.dates === undefined || q.dates === opts.dates;
+  if (sameNumerics && sameDates) return info.columnReaders;
+  const modes: ValueModes = {
+    ...connectionModes(opts),
+    numerics: sameNumerics ? opts.numerics : oneOf('numerics', q.numerics, NUMERICS_MODES, 'number'),
+    dates: sameDates ? opts.dates : resolveDatesMode(q.dates),
+  };
+  const key = `${modes.numerics}|${modes.dates}`;
   let readers = info.altReaders?.get(key);
   if (!readers) {
     const outputs = info.description.outputs;
@@ -516,6 +529,9 @@ export async function prepareParams(
       // Native DECFLOAT encoding: a JS number would otherwise be sent as a
       // binary double (lossy — '0.1' would pick up binary-rounding noise).
       prepared[i] = new DecFloatVal(encodeDecFloat(String(v), d.type === SqlType.DEC16 ? 8 : 16));
+    } else if (v != null && temporalKind(v) !== null) {
+      // Temporal value → exact wire fields (100 µs), zone kept for zoned targets.
+      prepared[i] = temporalParam(v, isZonedType(d.type), i);
     } else if (v instanceof Date && isZonedType(d.type)) {
       // A Date is an instant. Bound to a WITH TIME ZONE parameter it is sent
       // as that instant with zone +00:00, as executeBatch, node-postgres and

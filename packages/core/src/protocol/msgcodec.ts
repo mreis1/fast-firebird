@@ -7,6 +7,22 @@ import { decodeLocalDate, decodeTimeMs, decodeTimestamp, encodeTimestamp, encode
 import { ZonedDate, tzIdToZone, zoneToTzId } from '../types/zoned-date.js';
 import { decodeDecFloat } from '../types/decfloat.js';
 import { scaledBigInt, scaledNumber, type NumericsMode } from '../types/numeric.js';
+import {
+  TIME_TZ_BASE_DAYS,
+  WallTimeVal,
+  ZonedTimeVal,
+  formatDate,
+  formatTime,
+  formatTimeTz,
+  formatTimestamp,
+  formatTimestampTz,
+  requireTemporal,
+  temporalDate,
+  temporalDateTime,
+  temporalTime,
+  temporalZoned,
+  type DatesMode,
+} from '../types/date-modes.js';
 import { FirebirdError } from '../api/errors.js';
 
 /** Marker for a blob id decoded from a row; materialized after the fetch. */
@@ -45,11 +61,13 @@ export interface ValueModes {
   int64As: Int64Mode['int64As'];
   /** Scaled NUMERIC/DECIMAL: 'number' (lossy), 'safe', 'string' (exact). */
   numerics: NumericsMode;
-  /** WITH TIME ZONE columns: 'instant' (Date) or 'zoned' (ZonedDate). */
+  /** WITH TIME ZONE columns in 'date' mode: 'instant' (Date) or 'zoned' (ZonedDate). */
   timeZones: 'instant' | 'zoned';
+  /** Date/time columns: 'date' (JS Date), 'string' (exact text), 'temporal'. */
+  dates: DatesMode;
 }
 
-export const DEFAULT_VALUE_MODES: ValueModes = { int64As: 'auto', numerics: 'number', timeZones: 'instant' };
+export const DEFAULT_VALUE_MODES: ValueModes = { int64As: 'auto', numerics: 'number', timeZones: 'instant', dates: 'date' };
 
 const MIN_SAFE_BIG = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
@@ -74,8 +92,12 @@ export function makeColumnReader(
   modes: ValueModes = DEFAULT_VALUE_MODES,
 ): ColumnReader {
   const scale = desc.scale;
-  const { int64As, numerics } = modes;
+  const { int64As, numerics, dates } = modes;
   const tzMode = modes.timeZones;
+  if (dates !== 'date') {
+    const r = dateModeReader(desc.type, dates);
+    if (r) return r;
+  }
   switch (desc.type) {
     case SqlType.TEXT: {
       const len = desc.length;
@@ -170,6 +192,53 @@ export function makeColumnReader(
       return async () => null;
     default:
       throw new FirebirdError(`Unsupported SQL type ${desc.type} in result set`);
+  }
+}
+
+/**
+ * Readers for date/time columns in 'string' / 'temporal' mode (null for
+ * other types). Exact: full 1/10000 s precision, wall-clock fields as stored.
+ */
+function dateModeReader(type: number, dates: Exclude<DatesMode, 'date'>): ColumnReader | null {
+  const T = dates === 'temporal' ? requireTemporal() : null;
+  switch (type) {
+    case SqlType.TYPE_DATE:
+      return T ? async (w) => temporalDate(T, await w.readInt32()) : async (w) => formatDate(await w.readInt32());
+    case SqlType.TYPE_TIME:
+      return T
+        ? async (w) => temporalTime(T, (await w.readInt32()) >>> 0)
+        : async (w) => formatTime((await w.readInt32()) >>> 0);
+    case SqlType.TIMESTAMP:
+      return async (w) => {
+        const days = await w.readInt32();
+        const frac = (await w.readInt32()) >>> 0;
+        return T ? temporalDateTime(T, days, frac) : formatTimestamp(days, frac);
+      };
+    case SqlType.TIMESTAMP_TZ:
+    case SqlType.TIMESTAMP_TZ_EX: {
+      const extra = type === SqlType.TIMESTAMP_TZ_EX;
+      return async (w) => {
+        const days = await w.readInt32();
+        const frac = (await w.readInt32()) >>> 0;
+        const tzId = (await w.readInt32()) & 0xffff;
+        if (extra) await w.transport.read(4);
+        return T ? temporalZoned(T, days, frac, tzId) : formatTimestampTz(days, frac, tzId);
+      };
+    }
+    case SqlType.TIME_TZ:
+    case SqlType.TIME_TZ_EX: {
+      const extra = type === SqlType.TIME_TZ_EX;
+      return async (w) => {
+        const frac = (await w.readInt32()) >>> 0;
+        const tzId = (await w.readInt32()) & 0xffff;
+        if (extra) await w.transport.read(4);
+        // Temporal has no zoned time-of-day: a ZonedDateTime on Firebird's
+        // own anchor date (2020-01-01), which binds back unchanged.
+        return T ? temporalZoned(T, TIME_TZ_BASE_DAYS, frac, tzId) : formatTimeTz(frac, tzId);
+      };
+    }
+    default:
+      return null;
   }
 }
 
@@ -315,12 +384,22 @@ export type ParamValue =
   // turns it into ZonedDate(date, '+00:00') first: the exact instant.
   | Date
   | ZonedDate
+  // Temporal.PlainDate / PlainTime / PlainDateTime / ZonedDateTime / Instant
+  // (native or a polyfill): exact to 100 µs. Converted by prepareParams.
+  | TemporalValue
+  | WallTimeVal
+  | ZonedTimeVal
   | Buffer
   | BlobRef
   | DecFloatVal
   // Streaming BLOB source (fs.createReadStream, async generators, …):
   // uploaded segment-by-segment without buffering the whole value.
   | AsyncIterable<Buffer | string>;
+
+/** Any Temporal object (matched by its `Symbol.toStringTag`, e.g. 'Temporal.PlainDate'). */
+export interface TemporalValue {
+  readonly [Symbol.toStringTag]: `Temporal.${string}`;
+}
 
 const INT32_MIN = -2_147_483_648;
 const INT32_MAX = 2_147_483_647;
@@ -405,6 +484,22 @@ export function encodeParams(
       blr.byte(Blr.timestamp_tz);
       const { days, fractions } = encodeTimestampUtc(v.date);
       const tzId = zoneToTzId(v.zone);
+      values2.push((w) => w.int32(days).uint32(fractions).uint32(tzId));
+    } else if (v instanceof WallTimeVal) {
+      const { days, fractions } = v;
+      if (v.kind === 'date') {
+        blr.byte(Blr.sql_date);
+        values2.push((w) => w.int32(days));
+      } else if (v.kind === 'time') {
+        blr.byte(Blr.sql_time);
+        values2.push((w) => w.uint32(fractions));
+      } else {
+        blr.byte(Blr.timestamp);
+        values2.push((w) => w.int32(days).uint32(fractions));
+      }
+    } else if (v instanceof ZonedTimeVal) {
+      blr.byte(Blr.timestamp_tz);
+      const { days, fractions, tzId } = v;
       values2.push((w) => w.int32(days).uint32(fractions).uint32(tzId));
     } else if (v instanceof Date) {
       blr.byte(Blr.timestamp);
