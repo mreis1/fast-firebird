@@ -33,7 +33,7 @@ many of them asserting exact wire round-trip counts, byte-exact blob content
 (SHA-verified), and error-path connection reuse. Design trade-offs are
 documented where you'll hit them (eager-by-default blobs, lazy-handle
 transaction scoping, the statement-cache metadata-pinning caveat), and the
-repository's `plans/` and `diary/` directories record the *why* behind every
+repository's `plans/` directory records the *why* behind every
 decision.
 
 See [Performance](./performance) for measured numbers against `node-firebird`

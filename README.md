@@ -72,7 +72,7 @@ many of them asserting exact wire round-trip counts, byte-exact blob content
 (SHA-verified), and error-path connection reuse. Design trade-offs are
 documented where you'll hit them (eager-by-default blobs, lazy-handle
 transaction scoping, the statement-cache metadata-pinning caveat), and the
-`plans/` and `diary/` directories record the *why* behind every decision.
+`plans/` directory records the *why* behind every decision.
 
 ## Feature overview
 
@@ -1007,7 +1007,6 @@ apps/demo              live demo dashboard (feature explorer + benchmarks)
 plans/                 living design docs (architecture, performance, charsets, …)
 plans/research/        protocol notes extracted from node-firebird(2), jaybird,
                        rsfbclient and the Firebird core source
-diary/                 daily engineering log
 docker/                isolated FB 3/4/5/6 test matrix (compose project fast-firebird-test)
 scripts/               codegen + safe docker cleanup
 ```

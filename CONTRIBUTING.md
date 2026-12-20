@@ -59,13 +59,13 @@ packages/core          the wire-protocol driver (publishable)
 packages/drizzle       Drizzle ORM dialect on top of core (publishable)
 packages/benchmarks    perf harness vs node-firebird (latency proxy, private)
 apps/demo              live demo dashboard (private)
-plans/ diary/          engineering plans + daily engineering diary
-scripts/               codegen (gds messages) + docker cleanup
+plans/                 engineering plans
+scripts/               codegen (gds messages, time zones) + docker cleanup
 ```
 
-`plans/` and `diary/` are the maintainer's engineering record — you're welcome
-to read them for context (they document *why* almost every design decision was
-made), but PRs don't need to update them.
+`plans/` is the maintainer's engineering record — you're welcome
+to read it for context (it documents *why* almost every design decision was
+made), but PRs don't need to update it.
 
 ## Generated files — do not hand-edit
 

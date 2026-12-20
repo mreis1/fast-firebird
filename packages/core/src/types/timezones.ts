@@ -1,7 +1,7 @@
 // Generated from Firebird's src/common/TimeZones.h (tzdata 2026b).
 // Index i corresponds to time zone id (65535 - i) — the order is FIXED by
 // the Firebird project (new zones are appended, existing ids never move).
-// Regenerate with the snippet in diary/2026-07-13.md if the engine adds zones.
+// Regenerate with `node scripts/generate-timezones.mjs` if the engine adds zones.
 
 /* eslint-disable */
 export const TZ_NAMES: readonly string[] = [

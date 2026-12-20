@@ -485,7 +485,7 @@ re-measured numbers — blob 11–149×). Remaining active M6 work: publish
 `@fast-firebird/core` (LICENSE file, FUNDING, CONTRIBUTING/CoC/SECURITY,
 NOTICE for IDPL-derived generated files, package.json metadata, npm scope +
 provenance publish). README fully caught up 2026-07-15 (all shipped features
-+ ecosystem positioning). See `diary/2026-07-15.md` and `diary/2026-07-16.md`.
++ ecosystem positioning). (Details were in the engineering diary of 2026-07-15/16, now kept separately.)
 
 ## Status 2026-12-17 — correctness pass after the node-firebird review
 Reviewed node-firebird 2.14.0 → 2.28.0 (diary 2026-12-17). The comparison was
