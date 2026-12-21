@@ -6,7 +6,15 @@
  * numerics, DECFLOAT, zones, charsets) is core's, via
  * `@fast-firebird/core/internal`.
  */
-import { FirebirdError, ZonedDate, type ColumnInfo, type DatesMode, type NumericsMode } from '@fast-firebird/core';
+import {
+  FirebirdError,
+  ZonedDate,
+  type BlobMode,
+  type BlobsOption,
+  type ColumnInfo,
+  type DatesMode,
+  type NumericsMode,
+} from '@fast-firebird/core';
 import {
   TIME_TZ_BASE_DAYS,
   WallTimeVal,
@@ -519,22 +527,63 @@ export class InputFormats {
   }
 }
 
-/** Kept output columns → ColumnInfo, keys and row shaping (object / array). */
+/**
+ * Kept output columns → ColumnInfo, keys, row shaping (object / array) and
+ * the per-column blob mode (core's `blobs` option: 'eager' | 'lazy' |
+ * 'lazy-binary' | 'lazy-text' | { default, eager[], lazy[] }).
+ *
+ * Column lists (`only`, `exclude`, `blobs.eager/lazy`) match the row key
+ * case-insensitively, bare (`DOC`) or qualified (`T.DOC`). The OO API does
+ * not expose the FROM alias, so a qualifier matches the relation NAME (core
+ * matches the FROM alias, which is the relation name when no alias is used).
+ */
 export class RowShaper {
   readonly keys: (string | null)[];
   readonly columns: ColumnInfo[];
+  /** Per column: blob returned as a lazy handle (false for non-blobs). */
+  readonly lazyCol: boolean[];
+  readonly hasKeptEagerBlobs: boolean;
+  readonly hasKeptLazyBlobs: boolean;
   private readonly arrayMode: boolean;
 
-  constructor(cols: NativeColumn[], lowercaseKeys: boolean, opts: { only?: string[]; exclude?: string[]; rowMode?: 'object' | 'array' }) {
+  constructor(
+    cols: NativeColumn[],
+    lowercaseKeys: boolean,
+    opts: { only?: string[]; exclude?: string[]; rowMode?: 'object' | 'array'; blobs?: BlobsOption },
+    defaultBlobs: BlobsOption = 'eager',
+  ) {
     const only = opts.only?.map((s) => s.toLowerCase());
     const exclude = new Set(opts.exclude?.map((s) => s.toLowerCase()) ?? []);
+    const blobsOpt = opts.blobs ?? defaultBlobs;
+    const mode: BlobMode = typeof blobsOpt === 'string' ? blobsOpt : (blobsOpt.default ?? 'eager');
+    const forceEager = new Set(typeof blobsOpt === 'string' ? [] : (blobsOpt.eager ?? []).map((s) => s.toLowerCase()));
+    const forceLazy = new Set(typeof blobsOpt === 'string' ? [] : (blobsOpt.lazy ?? []).map((s) => s.toLowerCase()));
+    for (const c of forceEager) {
+      if (forceLazy.has(c)) throw new FirebirdError(`blobs: column '${c}' is listed as both eager and lazy`);
+    }
+    const lazyFor = (subType: number): boolean =>
+      mode === 'lazy' || (mode === 'lazy-binary' && subType !== 1) || (mode === 'lazy-text' && subType === 1);
     this.arrayMode = opts.rowMode === 'array';
+    this.lazyCol = [];
+    let keptEager = false;
+    let keptLazy = false;
     this.keys = cols.map((c, i) => {
       const raw = c.alias || c.field || `F${i + 1}`;
       const lower = raw.toLowerCase();
-      const kept = this.arrayMode || ((!only || only.includes(lower)) && !exclude.has(lower));
+      const qual = c.relation ? `${c.relation.toLowerCase()}.${lower}` : null;
+      const inList = (list: string[]) => list.includes(lower) || (qual !== null && list.includes(qual));
+      const inSet = (set: Set<string>) => set.has(lower) || (qual !== null && set.has(qual));
+      const kept = this.arrayMode || ((!only || inList(only)) && !inSet(exclude));
+      const isBlob = c.type === T.BLOB;
+      this.lazyCol[i] = isBlob && (inSet(forceLazy) ? true : inSet(forceEager) ? false : lazyFor(c.subType));
+      if (kept && isBlob) {
+        if (this.lazyCol[i]) keptLazy = true;
+        else keptEager = true;
+      }
       return kept ? (lowercaseKeys ? lower : raw) : null;
     });
+    this.hasKeptEagerBlobs = keptEager;
+    this.hasKeptLazyBlobs = keptLazy;
     this.columns = [];
     cols.forEach((c, i) => {
       const name = this.keys[i];
@@ -542,12 +591,16 @@ export class RowShaper {
     });
   }
 
-  shape(row: unknown[]): Record<string, unknown> {
-    if (this.arrayMode) return row as unknown as Record<string, unknown>;
+  /** Build the result row; `wrap` turns lazy blob ids into handles. */
+  shape(row: unknown[], wrap?: (cell: unknown, i: number) => unknown): Record<string, unknown> {
+    if (this.arrayMode) {
+      if (wrap) for (let i = 0; i < row.length; i++) row[i] = wrap(row[i], i);
+      return row as unknown as Record<string, unknown>;
+    }
     const obj: Record<string, unknown> = {};
     for (let i = 0; i < this.keys.length; i++) {
       const k = this.keys[i];
-      if (k != null) obj[k] = row[i];
+      if (k != null) obj[k] = wrap ? wrap(row[i], i) : row[i];
     }
     return obj;
   }

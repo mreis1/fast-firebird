@@ -20,6 +20,7 @@ export {
   type FetchMode,
 } from './attachment.js';
 export { isNativeAvailable } from './binding.js';
+export { Blob, prefetchBlobs } from './blob.js';
 export type { NativeColumn } from './codec.js';
 export {
   FirebirdError,
@@ -27,6 +28,7 @@ export {
   FirebirdConnectionError,
   FirebirdCancelledError,
   FirebirdStatementTimeoutError,
+  FirebirdBlobError,
   ZonedDate,
   type QueryResult,
   type QueryOptions,
@@ -34,4 +36,9 @@ export {
   type ColumnInfo,
   type QueryParams,
   type TransactionOptions,
+  type BlobHandle,
+  type BlobMode,
+  type BlobColumnModes,
+  type BlobsOption,
+  type BlobReadAheadOption,
 } from '@fast-firebird/core';

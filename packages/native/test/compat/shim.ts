@@ -8,6 +8,9 @@
 import { connect as nativeConnect, createDatabase as nativeCreate, type NativeConnectInput } from '../../src/attachment.js'; // not ../../src/index.js: that specifier is the alias
 
 export * from '@fast-firebird/core';
+// Lazy handles come from the native backend: `instanceof Blob` and
+// `prefetchBlobs` in core's tests must see the native class.
+export { Blob, prefetchBlobs } from '../../src/blob.js';
 
 const CORE_PORTS: Record<number, string> = { 30503: 'fb3', 30504: 'fb4', 30505: 'fb5', 30507: 'fb6' };
 const servers = new Map(
