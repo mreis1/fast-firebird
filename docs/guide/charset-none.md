@@ -61,7 +61,7 @@ Windows and Delphi actually do:
 Literals, aliases and identifiers typed into the statement travel in the
 connection charset, exactly like bound parameters: over `WIN1252`,
 `insert … values ('10€')` stores the same three bytes as binding `'10€'`.
-(Before 0.2.1 the statement always went out as UTF-8, so a literal `€` was
+(Before 0.3.0 the statement always went out as UTF-8, so a literal `€` was
 stored as five bytes and read back as `10â‚¬`.)
 
 On a `NONE` connection with `charsetNoneEncoding` or a `transcodeAdapter`,

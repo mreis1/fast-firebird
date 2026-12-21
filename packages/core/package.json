@@ -1,6 +1,6 @@
 {
   "name": "@fast-firebird/core",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Pure-TypeScript Firebird wire-protocol driver for Node.js (Firebird 3/4/5)",
   "license": "MIT",
   "author": "mreis1 (https://github.com/mreis1)",

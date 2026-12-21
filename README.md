@@ -556,7 +556,7 @@ await db.execute('insert into events (ts) values (?)',
 
 A plain `Date` bound to a `WITH TIME ZONE` parameter is stored as its exact
 instant with zone `+00:00`, in every path (query, prepared, batch, Drizzle),
-whatever the process and session time zones. **Changed in 0.2.1:** earlier
+whatever the process and session time zones. **Changed in 0.3.0:** earlier
 versions sent it as local wall-clock and let the server apply the session zone,
 which was off by the gap between the two zones. A `Date` bound to a naive
 `TIMESTAMP`/`DATE`/`TIME` uses its local wall-clock components. Details and

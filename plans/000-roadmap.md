@@ -547,7 +547,8 @@ Open, in order:
 4. Last: re-run benchmarks against a pinned current node-firebird and refresh
    the migration guide.
 
-Release note draft for the next release (behavior change, must carry a warning):
+**v0.3.0 (2026-12-21)** ships everything below; the final text is in
+`CHANGELOG.md` and the GitHub Release. Draft kept for history:
 
 > **Behavior change (FB4+):** a JS `Date` bound to a `TIMESTAMP/TIME WITH TIME
 > ZONE` parameter is now stored as its exact instant with zone `+00:00`, in
@@ -601,3 +602,7 @@ Release note draft for the next release (behavior change, must carry a warning):
 
 Release note: v0.2.0 was tagged before the package.json bump, so its publish
 run found "no new packages" and succeeded without publishing. npm is at 0.1.0.
+v0.3.0 is therefore the first npm release since 0.1.0; its notes point
+readers at the 0.2.0 notes. Release checklist for next time: bump
+package.json versions and CHANGELOG.md in the release PR, merge to main,
+green CI on main, THEN tag + GitHub Release (publish.yml).

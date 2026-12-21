@@ -52,8 +52,8 @@ await db.query("select cast(ts at time zone 'UTC' as varchar(40)) as s from even
 // [{ S: '2026-12-18 10:00:00.0000 UTC' }]
 ```
 
-::: warning Changed in 0.2.1
-Before 0.2.1, `query`/`execute` sent the `Date` without a zone, as local
+::: warning Changed in 0.3.0
+Before 0.3.0, `query`/`execute` sent the `Date` without a zone, as local
 wall-clock time, and the server read it in the **session** time zone. In the
 example above that stored `11:00 UTC`, one hour off, while `executeBatch`
 stored `10:00`. Rows written by those versions are off by

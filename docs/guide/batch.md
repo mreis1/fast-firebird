@@ -65,7 +65,7 @@ Every parameter type works, with a few worth calling out:
   with the batch automatically.
 - **DATE/TIME/TIMESTAMP** — JS `Date`; `WITH TIME ZONE` columns take a
   `ZonedDate` (or a `Date`, bound as its instant with zone `+00:00`, exactly
-  as `execute` does since 0.2.1).
+  as `execute` does since 0.3.0).
 - **BIGINT/INT128** — `number` or `bigint`.
 
 ## Error modes

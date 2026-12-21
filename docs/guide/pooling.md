@@ -32,7 +32,7 @@ same way.
 | Option | Effect |
 |---|---|
 | `validateAfterIdleMs: 1000` (default) | ping only connections idle for 1 s or more |
-| `validateAfterIdleMs: 0` | ping on every borrow (before 0.2.1) |
+| `validateAfterIdleMs: 0` | ping on every borrow (before 0.3.0) |
 | `validateOnAcquire: false` | never ping |
 
 The trade-off: a connection that dies inside the window (for example killed
