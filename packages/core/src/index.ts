@@ -31,6 +31,18 @@ export {
 } from './services/service.js';
 export type { QueryResult, Row, QueryOptions, ColumnInfo } from './api/session.js';
 export { Blob, prefetchBlobs } from './api/blob.js';
+export {
+  DIAGNOSTICS_CHANNELS,
+  type DiagnosticsConnectionInfo,
+  type QueryOperation,
+  type QueryTraceContext,
+  type ConnectMode,
+  type ConnectTraceContext,
+  type TransactionAction,
+  type TransactionTraceContext,
+  type PoolAcquireTraceContext,
+  type PoolReleaseMessage,
+} from './api/diagnostics.js';
 export { ZonedDate } from './types/zoned-date.js';
 export { DEFAULT_LOCK_TIMEOUT_SECONDS, type TransactionOptions, type IsolationLevel } from './protocol/transaction.js';
 export type { ParamValue, TemporalValue } from './protocol/msgcodec.js';

@@ -539,7 +539,7 @@ Open, in order:
    `resetOnRelease`; ChaCha as default crypt for a release that may change
    defaults; executeBatch ignores statementTimeoutMs; audit other
    "throw while writing a packet" paths.
-   Remaining candidates: DM-16 fbclient, DM-17 WASM, DM-18 diagnostics.
+   Remaining candidates: DM-16 fbclient, DM-17 WASM (DM-18 diagnostics done: see release note).
    Earlier list: exact numerics, query timeouts/cancel, skipping the ping
    on recently used pool connections, string/Temporal dates, auth/crypt
    negotiation, shared snapshots, optional fbclient backend. (The WONT DO on
@@ -588,6 +588,13 @@ Open, in order:
 > - `authPlugins` allow-list; `wireCryptPlugin` accepts an ordered list and is
 >   chosen from the server's list; the accepted auth plugin is remembered per
 >   host:port and user (on by default; `rememberAuthPlugin: false`).
+> - Diagnostics through `node:diagnostics_channel`: TracingChannels
+>   `fast-firebird:query`, `:connect`, `:transaction`, `:pool:acquire`, plain
+>   channel `fast-firebird:pool:release`. Payloads give SQL, operation,
+>   database/host/port/user (never the password), protocol version, row
+>   counts and the number of round trips. Parameters only with
+>   `diagnostics: { includeParams: true }`. Nothing is built when nobody
+>   subscribes. See docs/guide/diagnostics.md.
 >
 > **Behavior changes to note:** `wireCrypt: 'enabled'` against a server with
 > `WireCrypt = Disabled` now connects unencrypted, as fbclient does (it used

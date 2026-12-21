@@ -10,6 +10,7 @@ import { FirebirdError } from './errors.js';
 import { executeBatchStatement, type BatchOptions, type BatchResult, type BatchRows } from './batch.js';
 import type { QueryParams } from './named-params.js';
 import type { Attachment } from './attachment.js';
+import { queryTracer, traceQuery, traceStream, traceTransaction, transactionTracer, type TransactionAction } from './diagnostics.js';
 
 /** isc_read_only_trans: "attempted update during read-only transaction". */
 const ISC_READ_ONLY_TRANS = 335544361;
@@ -118,7 +119,14 @@ export class Transaction {
   }
 
   /** Run a statement and return rows + affected-record count. */
-  async run<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): Promise<QueryResult<T>> {
+  run<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): Promise<QueryResult<T>> {
+    return queryTracer.hasSubscribers
+      ? traceQuery(this.att, 'query', sql, params, this.currentHandle, () => this.runUntraced<T>(sql, params, options))
+      : this.runUntraced<T>(sql, params, options);
+  }
+
+  /** @internal `run` without the diagnostics span (the caller traces). */
+  async runUntraced<T = Row>(sql: string, params: QueryParams, options?: QueryOptions): Promise<QueryResult<T>> {
     this.assertActive();
     const attempt = () =>
       cancellable(this.att.session, options ?? {}, (fn) => this.att.withLock(fn), () =>
@@ -156,7 +164,8 @@ export class Transaction {
    */
   async executeBatch(sql: string, rows: BatchRows, options?: BatchOptions): Promise<BatchResult> {
     this.assertActive();
-    return this.att.withLock(() => executeBatchStatement(this.att.session, this.handle, sql, rows, options));
+    const work = () => this.att.withLock(() => executeBatchStatement(this.att.session, this.handle, sql, rows, options));
+    return queryTracer.hasSubscribers ? traceQuery(this.att, 'batch', sql, undefined, this.handle, work) : work();
   }
 
   /**
@@ -166,7 +175,7 @@ export class Transaction {
    */
   queryStream<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): AsyncGenerator<T> {
     this.assertActive();
-    return streamRows(
+    const rows = streamRows(
       this.att.session,
       this.handle,
       sql,
@@ -174,6 +183,7 @@ export class Transaction {
       (fn) => this.att.withLock(fn),
       this.runContext(options),
     ) as AsyncGenerator<T>;
+    return queryTracer.hasSubscribers ? traceStream(this.att, sql, params, this.handle, rows) : rows;
   }
 
   /**
@@ -223,11 +233,20 @@ export class Transaction {
     }
   }
 
+  /** Run a lifecycle step, inside a diagnostics span when someone listens. */
+  private traced<T>(action: TransactionAction, fn: () => Promise<T>, options?: TransactionOptions): Promise<T> {
+    if (!transactionTracer.hasSubscribers) return fn();
+    return traceTransaction(this.att, action, this.currentHandle, options, fn, () => this.currentHandle);
+  }
+
   async commit(): Promise<void> {
     this.assertActive();
     this.finished = true;
     try {
-      await this.att.withLock(() => commitTransaction(this.att.wire, this.handle));
+      const work = () => commitTransaction(this.att.wire, this.handle);
+      await (transactionTracer.hasSubscribers
+        ? this.traced('commit', () => this.att.withLock(work))
+        : this.att.withLock(work));
     } catch (err) {
       // A refused commit leaves the transaction ALIVE server-side — e.g. DDL
       // metadata locks are taken at commit time, so "object in use" surfaces
@@ -244,7 +263,10 @@ export class Transaction {
     this.assertActive();
     this.finished = true;
     try {
-      await this.att.withLock(() => rollbackTransaction(this.att.wire, this.handle));
+      const work = () => rollbackTransaction(this.att.wire, this.handle);
+      await (transactionTracer.hasSubscribers
+        ? this.traced('rollback', () => this.att.withLock(work))
+        : this.att.withLock(work));
     } catch (err) {
       this.finished = false;
       throw err;
@@ -255,12 +277,14 @@ export class Transaction {
   /** Commit but keep the transaction context open for further work. */
   async commitRetaining(): Promise<void> {
     this.assertActive();
-    await this.att.withLock(() => commitTransaction(this.att.wire, this.handle, true));
+    await this.traced('commitRetaining', () => this.att.withLock(() => commitTransaction(this.att.wire, this.handle, true)));
   }
 
   async rollbackRetaining(): Promise<void> {
     this.assertActive();
-    await this.att.withLock(() => rollbackTransaction(this.att.wire, this.handle, true));
+    await this.traced('rollbackRetaining', () =>
+      this.att.withLock(() => rollbackTransaction(this.att.wire, this.handle, true)),
+    );
   }
 
   /**
@@ -278,6 +302,10 @@ export class Transaction {
    */
   async restart(options: RestartOptions = {}): Promise<void> {
     this.assertSameAttachment();
+    await this.traced('restart', () => this.restartUntraced(options), options);
+  }
+
+  private async restartUntraced(options: RestartOptions): Promise<void> {
     const action = options.action ?? 'commit';
     if (!this.finished) {
       await this.att.withLock(() =>

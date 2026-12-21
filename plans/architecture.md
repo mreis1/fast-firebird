@@ -86,6 +86,31 @@ using a bundled message table for common codes; fall back to raw codes).
 Zero-cost when off: `debug`-style lazy tracer injected at transport and wire
 layers (`FASTFIREBIRD_DEBUG=wire,crypt`). Optionally a packet hex-dump mode.
 
+### Diagnostics (`node:diagnostics_channel`) — `src/api/diagnostics.ts`
+Public tracing contract for APM/OpenTelemetry (guide: docs/guide/diagnostics.md):
+TracingChannels `fast-firebird:query` (operation = query/stream/prepare/
+prepared/batch/script), `fast-firebird:connect` (attach/create/reconnect),
+`fast-firebird:transaction` (start/commit/rollback/…Retaining/restart),
+`fast-firebird:pool:acquire` (waitMs), and the plain channel
+`fast-firebird:pool:release` (heldMs). Without `diagnostics_channel.
+tracingChannel` the same five `tracing:<name>:*` names publish as plain
+channels with the same payloads. Payloads carry a per-connection
+`DiagnosticsConnectionInfo` (no password), rowCount/rowsAffected, and
+`roundTrips` = delta of `Attachment.roundTrips` (wire flush counter) over the
+span. Parameters only with `diagnostics: { includeParams: true }`.
+
+Call-site pattern: each public method checks `<tracer>.hasSubscribers` and
+either calls its `…Untraced` body directly (no payload, no closure) or wraps it
+in `traceQuery`/`traceTransaction`. A one-shot `db.run` traces once around
+start+statement+commit and calls `tx.runUntraced` so it does not nest a second
+query span. Streams use `traceStream` (start on first `next()`, asyncEnd after
+the source's cleanup, `closedEarly` on early break; not run through
+`tracePromise`, so bound stores do not follow iteration). Measured
+(2026-12-21, Node 22, in-process micro-bench over a fake statement): no
+subscriber = no measurable delta (88 vs 88 ns/op); a no-op subscriber on all
+five events ≈ +0.3 µs per operation. Against ~350 µs per localhost query in a
+transaction, both sit inside the noise of a live before/after run on fb5.
+
 ### ESM + CJS
 tsup dual build; no top-level await in src.
 
