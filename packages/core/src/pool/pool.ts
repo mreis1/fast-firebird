@@ -1,14 +1,84 @@
-import { connect, type Attachment, type ConnectInput } from '../api/attachment.js';
+import { connect as coreConnect, type Attachment, type ConnectInput } from '../api/attachment.js';
 import { FirebirdError } from '../api/errors.js';
 import type { Transaction } from '../api/transaction.js';
 import type { TransactionOptions } from '../protocol/transaction.js';
 import type { QueryResult, Row } from '../api/session.js';
 import type { QueryParams } from '../api/named-params.js';
-import type { BatchOptions, BatchResult, BatchRows } from '../api/batch.js';
-import { poolAcquireTracer, poolReleaseChannel, type PoolAcquireTraceContext, type PoolReleaseMessage } from '../api/diagnostics.js';
+import {
+  poolAcquireTracer,
+  poolReleaseChannel,
+  type DiagnosticsConnectionInfo,
+  type PoolAcquireTraceContext,
+  type PoolReleaseMessage,
+} from '../api/diagnostics.js';
 import { runSharedSnapshot, type SharedSnapshot, type SharedSnapshotOptions } from './snapshot.js';
 
-export interface PoolOptions extends ConnectInput {
+/**
+ * What the pool needs from a connection — derived from what `Pool` actually
+ * calls, nothing more. Core's wire `Attachment` and `@fast-firebird/native`'s
+ * `NativeAttachment` both satisfy it structurally; any other implementation
+ * can be pooled through `createPool(options, connect)`.
+ *
+ * Optional members degrade as documented on each one.
+ */
+export interface PoolableConnection {
+  /** False once the connection is detached or known broken: the pool discards it instead of reusing it. */
+  readonly isAlive: boolean;
+  /** Liveness round trip, used by `validateOnAcquire`. */
+  ping(): Promise<void>;
+  /** `timeoutMs` comes from `pool.close({ timeoutMs })`; an implementation may ignore it. */
+  disconnect(options?: { timeoutMs?: number }): Promise<void>;
+  /** Free every cached prepared statement now (`statementCache: 'clear-on-release'`, `pool.clearStatementCaches()`). */
+  clearStatementCache(): Promise<void>;
+  query<T = Row>(sql: string, params?: QueryParams): Promise<T[]>;
+  queryOne<T = Row>(sql: string, params?: QueryParams): Promise<T | undefined>;
+  run<T = Row>(sql: string, params?: QueryParams): Promise<QueryResult<T>>;
+  execute(sql: string, params?: QueryParams): Promise<number>;
+  /** Shape is implementation-defined; `pool.executeBatch` forwards to it with the same signature. */
+  executeBatch(sql: string, rows: never, options?: never): Promise<unknown>;
+  /** The transaction type is taken from `startTransaction`'s result (see `PoolTransaction`). */
+  startTransaction(options?: TransactionOptions): Promise<unknown>;
+  transaction<T>(fn: TransactionCallback<T>, options?: TransactionOptions): Promise<T>;
+  /**
+   * `ALTER SESSION RESET` for `resetOnRelease`. A connection without it
+   * cannot be pooled with `resetOnRelease: true`: the pool refuses to open
+   * connections (the first acquire rejects) rather than leak session state.
+   */
+  resetSession?(options?: { clearStatementCache?: boolean }): Promise<void>;
+  /** `false` makes the pool refuse `resetOnRelease` for this server (Firebird 3). Absent = trust `resetSession`. */
+  readonly supportsSessionReset?: boolean;
+  /** Shown in the `resetOnRelease` refusal message. */
+  readonly protocolVersion?: number;
+  /**
+   * Connection descriptor for the `fast-firebird:pool:*` diagnostics
+   * channels. Absent: the pool describes the connection from its own options
+   * (`protocolVersion: 0`).
+   */
+  readonly diagnosticsInfo?: DiagnosticsConnectionInfo;
+}
+
+/**
+ * A transaction callback whose parameter type is left to the implementation:
+ * declared as a method so it is checked bivariantly, which lets
+ * `(tx: Transaction) => …` and `(tx: NativeTransaction) => …` both fit.
+ */
+type TransactionCallback<T> = { bivariant(tx: unknown): Promise<T> }['bivariant'];
+
+/** The transaction type a pooled connection hands out (`Transaction` for core, `NativeTransaction` for native). */
+export type PoolTransaction<C extends PoolableConnection> = Awaited<ReturnType<C['startTransaction']>>;
+
+/** Opens one pooled connection. Receives the pool's whole options object (pool settings included). */
+export type PoolConnector<C extends PoolableConnection, O> = (options: O) => Promise<C>;
+
+/** Where the pool connects — read only for diagnostics payloads. */
+export interface PoolTarget {
+  database?: string;
+  host?: string;
+  port?: number;
+}
+
+/** Pool behaviour knobs, independent of how connections are opened. */
+export interface PoolSettings {
   /** Connections kept warm even when idle. Default 0. */
   min?: number;
   /** Hard ceiling on open connections. Default 10. */
@@ -64,6 +134,9 @@ export interface PoolOptions extends ConnectInput {
   resetOnRelease?: boolean;
 }
 
+/** Options for a pool of core (wire protocol) connections: connect options plus pool settings. */
+export interface PoolOptions extends ConnectInput, PoolSettings {}
+
 export interface PoolStats {
   total: number;
   idle: number;
@@ -71,15 +144,25 @@ export interface PoolStats {
   pending: number;
 }
 
-interface IdleEntry {
-  conn: Attachment;
+interface IdleEntry<C> {
+  conn: C;
   since: number;
 }
 
-interface Waiter {
-  resolve: (conn: Attachment) => void;
+interface Waiter<C> {
+  resolve: (conn: C) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+/** Drop a borrowed connection's statement cache without a round trip of its own. */
+function dropCacheLazily(conn: PoolableConnection): void {
+  // Core's wire Attachment: clearing queues deferred frees that ride the next
+  // packet (zero extra round trips). Other connections: their own async
+  // clear, which they serialize behind the borrower's operations.
+  const cache = (conn as { session?: { cache?: { clear(): void } | null } }).session?.cache;
+  if (cache) cache.clear();
+  else if (!('session' in conn)) void conn.clearStatementCache().catch(() => undefined);
 }
 
 /**
@@ -89,11 +172,15 @@ interface Waiter {
  * unless `statementCache: 'clear-on-release'` opts out (DDL-friendly mode).
  * Acquire is LIFO (most recently released first), so the warmest cache is
  * always the one handed out next.
+ *
+ * Generic over the connection type: `new Pool(options)` pools core's wire
+ * `Attachment`; `new Pool(options, connect)` pools whatever `connect` opens
+ * (e.g. `@fast-firebird/native`'s `NativeAttachment`, via its `createPool`).
  */
-export class Pool {
-  private readonly idle: IdleEntry[] = [];
-  private readonly inUse = new Set<Attachment>();
-  private readonly waiters: Waiter[] = [];
+export class Pool<C extends PoolableConnection = Attachment, O extends PoolSettings & PoolTarget = PoolOptions> {
+  private readonly idle: IdleEntry<C>[] = [];
+  private readonly inUse = new Set<C>();
+  private readonly waiters: Waiter<C>[] = [];
   private readonly min: number;
   private readonly max: number;
   private readonly acquireTimeoutMs: number;
@@ -103,16 +190,27 @@ export class Pool {
   private readonly statementCacheMode: 'keep' | 'clear-on-release';
   private readonly resetOnRelease: boolean;
   /** Released connections whose session reset is still running (count toward `max`). */
-  private readonly resetting = new Set<Attachment>();
+  private readonly resetting = new Set<C>();
   private pendingCreates = 0;
   /** The subset of `pendingCreates` started on behalf of queued waiters. */
   private waiterCreates = 0;
   private closed = false;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   /** Checkout times, recorded only while a diagnostics subscriber listens. */
-  private readonly checkedOutAt = new WeakMap<Attachment, number>();
+  private readonly checkedOutAt = new WeakMap<C, number>();
+  private readonly connector: PoolConnector<C, O>;
+  /** Built on first use: diagnostics descriptor for connections without `diagnosticsInfo`. */
+  private fallbackInfo: DiagnosticsConnectionInfo | undefined;
 
-  constructor(private readonly options: PoolOptions) {
+  /**
+   * @param connect opens one connection; default: core's wire `connect`
+   *   (then `C` must be `Attachment` — use the default type parameters).
+   */
+  constructor(
+    private readonly options: O,
+    connect?: PoolConnector<C, O>,
+  ) {
+    this.connector = connect ?? (coreConnect as unknown as PoolConnector<C, O>);
     this.min = Math.max(0, options.min ?? 0);
     this.max = Math.max(1, options.max ?? 10);
     this.acquireTimeoutMs = options.acquireTimeoutMs ?? 30_000;
@@ -155,17 +253,32 @@ export class Pool {
     }
   }
 
-  private async newConnection(): Promise<Attachment> {
-    const conn = await connect(this.options);
-    if (this.resetOnRelease && !conn.supportsSessionReset) {
+  private async newConnection(): Promise<C> {
+    const conn = await this.connector(this.options);
+    if (this.resetOnRelease && (typeof conn.resetSession !== 'function' || conn.supportsSessionReset === false)) {
       // Silently skipping the reset would leak session state between
       // borrowers — exactly what the option promises to prevent.
       void conn.disconnect().catch(() => undefined);
       throw new FirebirdError(
-        `resetOnRelease needs Firebird 4 or later (ALTER SESSION RESET); this server speaks wire protocol ${conn.protocolVersion} (Firebird 3) — drop the option for this server`,
+        typeof conn.resetSession !== 'function'
+          ? 'resetOnRelease is not supported by this connection type (it has no resetSession()) — drop the option'
+          : `resetOnRelease needs Firebird 4 or later (ALTER SESSION RESET); this server speaks wire protocol ${conn.protocolVersion} (Firebird 3) — drop the option for this server`,
       );
     }
     return conn;
+  }
+
+  private infoOf(conn: C): DiagnosticsConnectionInfo {
+    return (
+      conn.diagnosticsInfo ??
+      (this.fallbackInfo ??= {
+        database: this.options.database ?? '',
+        host: this.options.host ?? '',
+        port: this.options.port ?? 0,
+        user: (this.options as { user?: string }).user ?? '',
+        protocolVersion: 0,
+      })
+    );
   }
 
   /**
@@ -182,7 +295,7 @@ export class Pool {
   }
 
   private async createForWaiter(): Promise<void> {
-    let conn: Attachment | null = null;
+    let conn: C | null = null;
     let failure: Error | null = null;
     try {
       conn = await this.newConnection();
@@ -233,22 +346,23 @@ export class Pool {
   }
 
   /** Borrow a connection. Remember to `release` it (prefer `use`). */
-  acquire(): Promise<Attachment> {
+  acquire(): Promise<C> {
     return poolAcquireTracer.hasSubscribers ? this.tracedAcquire() : this.acquireUntraced();
   }
 
-  private tracedAcquire(): Promise<Attachment> {
+  private tracedAcquire(): Promise<C> {
     const ctx: PoolAcquireTraceContext = {
-      database: this.options.database,
-      host: this.options.host ?? '127.0.0.1',
-      port: this.options.port ?? 3050,
+      database: this.options.database ?? '',
+      // Core's wire defaults; a custom connector without `host` opens locally.
+      host: this.options.host ?? (this.connector === (coreConnect as unknown) ? '127.0.0.1' : ''),
+      port: this.options.port ?? (this.connector === (coreConnect as unknown) ? 3050 : 0),
       max: this.max,
     };
     const t0 = performance.now();
     return poolAcquireTracer.tracePromise(async () => {
       try {
         const conn = await this.acquireUntraced();
-        ctx.connection = conn.diagnosticsInfo;
+        ctx.connection = this.infoOf(conn);
         ctx.stats = this.stats();
         this.checkedOutAt.set(conn, performance.now());
         return conn;
@@ -258,7 +372,7 @@ export class Pool {
     }, ctx);
   }
 
-  private async acquireUntraced(): Promise<Attachment> {
+  private async acquireUntraced(): Promise<C> {
     if (this.closed) throw new Error('Pool is closed');
     this.ensureSweep();
 
@@ -306,7 +420,7 @@ export class Pool {
     }
 
     // At capacity: wait for a release.
-    return new Promise<Attachment>((resolve, reject) => {
+    return new Promise<C>((resolve, reject) => {
       const timer = setTimeout(() => {
         const idx = this.waiters.findIndex((w) => w.timer === timer);
         if (idx >= 0) this.waiters.splice(idx, 1);
@@ -318,7 +432,7 @@ export class Pool {
   }
 
   /** Return a borrowed connection to the pool (or discard if unhealthy). */
-  release(conn: Attachment): void {
+  release(conn: C): void {
     if (!this.inUse.delete(conn)) return; // not ours / double release
     if (poolReleaseChannel.hasSubscribers) this.publishRelease(conn);
     if (this.closed || !conn.isAlive) {
@@ -333,14 +447,14 @@ export class Pool {
     this.park(conn, this.statementCacheMode === 'clear-on-release');
   }
 
-  private publishRelease(conn: Attachment): void {
+  private publishRelease(conn: C): void {
     const at = this.checkedOutAt.get(conn);
     this.checkedOutAt.delete(conn);
     const stats = this.stats();
     // Out of `inUse` already but not parked yet: count it as still in use.
     stats.inUse++;
     stats.total++;
-    const msg: PoolReleaseMessage = { connection: conn.diagnosticsInfo, stats };
+    const msg: PoolReleaseMessage = { connection: this.infoOf(conn), stats };
     if (at !== undefined) msg.heldMs = performance.now() - at;
     poolReleaseChannel.publish(msg);
   }
@@ -350,10 +464,11 @@ export class Pool {
    * `inUse` meanwhile (so it can be neither borrowed nor released twice) but
    * still counts toward `max`. A cache clear rides the reset's packet.
    */
-  private resetThenPark(conn: Attachment): void {
+  private resetThenPark(conn: C): void {
     this.resetting.add(conn);
     const clear = this.statementCacheMode === 'clear-on-release';
-    conn.resetSession({ clearStatementCache: clear }).then(
+    // newConnection() refused connections without resetSession.
+    conn.resetSession!({ clearStatementCache: clear }).then(
       () => {
         this.resetting.delete(conn);
         if (this.closed || !conn.isAlive) {
@@ -373,12 +488,12 @@ export class Pool {
   }
 
   /** Hand a healthy connection to the next waiter, else park it idle. */
-  private park(conn: Attachment, clear: boolean): void {
+  private park(conn: C, clear: boolean): void {
     const waiter = this.waiters.shift();
     if (waiter) {
       // Hand-off to a waiter: drop the entries now — the deferred frees ride
       // the first packet the next borrower sends (zero extra round trips).
-      if (clear) conn.session.cache?.clear();
+      if (clear) dropCacheLazily(conn);
       clearTimeout(waiter.timer);
       this.inUse.add(conn);
       waiter.resolve(conn);
@@ -403,11 +518,11 @@ export class Pool {
    */
   async clearStatementCaches(): Promise<void> {
     await Promise.all(this.idle.map((e) => e.conn.clearStatementCache().catch(() => undefined)));
-    for (const conn of this.inUse) conn.session.cache?.clear();
+    for (const conn of this.inUse) dropCacheLazily(conn);
   }
 
   /** Acquire → run `fn` → release (even on error). The safe default. */
-  async use<T>(fn: (conn: Attachment) => Promise<T>): Promise<T> {
+  async use<T>(fn: (conn: C) => Promise<T>): Promise<T> {
     const conn = await this.acquire();
     try {
       return await fn(conn);
@@ -430,7 +545,7 @@ export class Pool {
    */
   async map<T, R>(
     items: readonly T[],
-    fn: (conn: Attachment, item: T, index: number) => Promise<R>,
+    fn: (conn: C, item: T, index: number) => Promise<R>,
     opts: { concurrency?: number } = {},
   ): Promise<R[]> {
     const limit = Math.max(1, Math.min(opts.concurrency ?? this.max, this.max));
@@ -460,7 +575,7 @@ export class Pool {
    * same number (`isc_tpb_at_snapshot_number`), so every participant sees
    * exactly the same committed data. The leader transaction stays open until
    * `fn` settles, then commits (rolls back on error); read-only by default.
-   * Throws a clear error on Firebird 3.
+   * Throws a clear error on Firebird 3. Core (wire) pools only.
    *
    * ```ts
    * const [orders, totals] = await pool.snapshot((snap) =>
@@ -471,7 +586,7 @@ export class Pool {
    * );
    * ```
    */
-  snapshot<T>(fn: (snap: SharedSnapshot) => Promise<T>, options?: SharedSnapshotOptions): Promise<T> {
+  snapshot<T>(this: Pool<Attachment, O>, fn: (snap: SharedSnapshot) => Promise<T>, options?: SharedSnapshotOptions): Promise<T> {
     return runSharedSnapshot(this, fn, options);
   }
 
@@ -487,6 +602,7 @@ export class Pool {
    * ```
    */
   mapSnapshot<T, R>(
+    this: Pool<Attachment, O>,
     items: readonly T[],
     fn: (tx: Transaction, item: T, index: number) => Promise<R>,
     opts: { concurrency?: number } & SharedSnapshotOptions = {},
@@ -512,13 +628,17 @@ export class Pool {
     return this.use((c) => c.execute(sql, params));
   }
 
-  /** Bulk DML via the wire batch API on a borrowed connection (see `Attachment.executeBatch`). */
-  executeBatch(sql: string, rows: BatchRows, options?: BatchOptions): Promise<BatchResult> {
-    return this.use((c) => c.executeBatch(sql, rows, options));
+  /**
+   * Bulk DML on a borrowed connection, with the connection's own
+   * `executeBatch` signature (core: the wire batch API, see
+   * `Attachment.executeBatch`).
+   */
+  executeBatch(...args: Parameters<C['executeBatch']>): ReturnType<C['executeBatch']> {
+    return this.use((c) => (c.executeBatch as (...a: unknown[]) => Promise<unknown>)(...args)) as ReturnType<C['executeBatch']>;
   }
 
-  transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T> {
-    return this.use((c) => c.transaction(fn, options));
+  transaction<T>(fn: (tx: PoolTransaction<C>) => Promise<T>, options?: TransactionOptions): Promise<T> {
+    return this.use((c) => c.transaction(fn as TransactionCallback<T>, options));
   }
 
   /** `await using pool = await createPool(…)` → closes at scope exit. */
@@ -551,9 +671,21 @@ export class Pool {
   }
 }
 
-/** Create (and optionally warm up) a connection pool. */
-export async function createPool(options: PoolOptions): Promise<Pool> {
-  const pool = new Pool(options);
+/**
+ * Create (and optionally warm up) a connection pool. With only options it
+ * pools core's wire connections; pass `connect` to pool another connection
+ * type (it receives the whole options object).
+ */
+export function createPool(options: PoolOptions): Promise<Pool>;
+export function createPool<C extends PoolableConnection, O extends PoolSettings & PoolTarget>(
+  options: O,
+  connect: PoolConnector<C, O>,
+): Promise<Pool<C, O>>;
+export async function createPool(
+  options: PoolSettings & PoolTarget,
+  connect?: PoolConnector<PoolableConnection, PoolSettings & PoolTarget>,
+): Promise<unknown> {
+  const pool = new Pool(options, connect);
   if (options.min && options.min > 0) await pool.warmup();
   return pool;
 }

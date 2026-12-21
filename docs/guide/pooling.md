@@ -20,6 +20,13 @@ checkouts hit the same hot statement set. The pool enforces `max` concurrency,
 validates connections with `op_ping` on borrow, evicts idle connections down
 to `min`, and times out `acquire` when saturated.
 
+The same `Pool` also pools connections opened by another backend:
+`createPool` from `@fast-firebird/native` returns this pool over
+`NativeAttachment`s (same options and methods; see [Native client
+library](./native#connection-pool) for what differs). Any connection type with
+the methods the pool uses (`PoolableConnection`) can be pooled with
+`createPool(options, connect)`, and `acquire()` returns that type.
+
 ### Validation on borrow
 
 A connection that came back to the pool less than `validateAfterIdleMs` ago

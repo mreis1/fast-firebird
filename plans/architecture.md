@@ -52,7 +52,9 @@ src/
     charsets.ts            — charset id ⇄ name ⇄ bytes-per-char table
     decoder.ts             — text decode/encode incl. NONE strategy, transcodeAdapter,
                              per-field overrides (charsetOverrides)
-  pool/pool.ts             — connection pool
+  pool/pool.ts             — connection pool, generic over a structural
+                             PoolableConnection + injected connect (default:
+                             wire connect; @fast-firebird/native plugs its own)
   script/                  — script parser (SET TERM aware) — later split to own pkg
   events/                  — POST_EVENT listener (aux connection)
   services/                — Services API

@@ -1,7 +1,17 @@
 export { connect, create as createDatabase, Attachment, type ConnectInput } from './api/attachment.js';
 export { Transaction, type RestartOptions } from './api/transaction.js';
 export { PreparedStatement } from './api/prepared.js';
-export { Pool, createPool, type PoolOptions, type PoolStats } from './pool/pool.js';
+export {
+  Pool,
+  createPool,
+  type PoolOptions,
+  type PoolStats,
+  type PoolSettings,
+  type PoolTarget,
+  type PoolConnector,
+  type PoolableConnection,
+  type PoolTransaction,
+} from './pool/pool.js';
 export { SharedSnapshot, type SharedSnapshotOptions } from './pool/snapshot.js';
 export {
   parseScript,

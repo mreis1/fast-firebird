@@ -27,7 +27,7 @@ const KNOWN: { re: RegExp; code: number; sqlState?: string; cls?: typeof Firebir
   { re: /^arithmetic exception, numeric overflow, or string truncation/im, code: 335544321, sqlState: '22000' },
   { re: /^conversion error from string/im, code: 335544334, sqlState: '22018' },
   { re: /^validation error for column/im, code: 335544347, sqlState: '23000' },
-  { re: /^I\/O error during|^Unable to complete network request|^Error reading data from the connection|^connection shutdown/im, code: 335544721, sqlState: '08006', cls: FirebirdConnectionError },
+  { re: /^I\/O error during|^Unable to complete network request|^Error reading data from the connection|^Error writing data to the connection|^connection lost to database|^connection shutdown/im, code: 335544721, sqlState: '08006', cls: FirebirdConnectionError },
 ];
 
 /** Statement-timeout messages (config, attachment and statement level). */
