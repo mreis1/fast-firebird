@@ -85,6 +85,7 @@ export default defineConfig({
           text: 'Ecosystem',
           items: [
             { text: 'Drizzle ORM', link: '/guide/drizzle' },
+            { text: 'Native client library (experimental)', link: '/guide/native' },
             { text: 'Performance', link: '/guide/performance' },
           ],
         },

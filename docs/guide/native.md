@@ -1,0 +1,111 @@
+# Native client library (experimental)
+
+::: warning Experimental
+`@fast-firebird/native` is a prototype. It is not published yet, and its API
+and supported features may change. For production use today, use
+`@fast-firebird/core`.
+:::
+
+`@fast-firebird/core` speaks the Firebird wire protocol in pure TypeScript and
+needs no native code. `@fast-firebird/native` is an **optional** companion
+that runs the same API through the official Firebird client library
+(fbclient). Use it when:
+
+- you want **embedded mode**: open a local `.fdb` file with no server process
+  (the Firebird engine runs inside your Node.js process), or
+- your deployment requires the official client library.
+
+If neither applies, stay on `@fast-firebird/core`: installing it adds no native
+code, and nothing in core changes when the native package exists.
+
+## Install
+
+```sh
+npm i @fast-firebird/native
+```
+
+The package depends on
+[`node-firebird-native-api`](https://www.npmjs.com/package/node-firebird-native-api),
+which is compiled at install time: you need a C++ toolchain and Python
+(node-gyp). At runtime you need a Firebird 3+ client installation:
+
+| Platform | Default library looked up |
+|---|---|
+| Linux | `$FIREBIRD/lib/libfbclient.so`, `/opt/firebird/lib/libfbclient.so`, then the loader path |
+| macOS | `$FIREBIRD/lib/libfbclient.dylib`, `/Library/Frameworks/Firebird.framework/Libraries/libfbclient.dylib` |
+| Windows | `%FIREBIRD%\fbclient.dll`, then `fbclient.dll` on the path |
+
+Override with the `clientLibrary` option or the `FB_CLIENT_LIBRARY`
+environment variable. Embedded mode also needs the engine plugin
+(`plugins/libEngine13`) from a full Firebird installation.
+
+## Use
+
+```ts
+import { connect, createDatabase, isNativeAvailable } from '@fast-firebird/native';
+
+// Remote server, through fbclient
+const db = await connect({ host: 'db.example', database: '/data/app.fdb', user: 'SYSDBA', password: 'masterkey' });
+
+// Embedded: no host → the file is opened locally, no server needed
+const local = await createDatabase({ database: '/var/app/local.fdb' });
+
+const rows = await db.query('select id, name from customers where id = ?', [42]);
+await db.transaction(async (tx) => {
+  await tx.execute('insert into audit (msg) values (@msg)', { msg: 'hello' });
+});
+```
+
+The attachment has the same methods and row shapes as core's `Attachment`:
+`query`, `queryOne`, `run`, `execute`, `transaction`, `startTransaction`,
+`prepare`, `queryStream`, `executeScript`, `events`, `executeBatch`, `ping`,
+`disconnect`, `dropDatabase`. Options such as `numerics`, `dates`, `int64As`,
+`timeZones`, `charset`, `charsetNoneEncoding`, `transliterations`,
+`charsetOverrides`, `lowercaseKeys`, `defaultTransaction`, `statementTimeoutMs`
+and `fetchSize` behave as in core.
+
+`isNativeAvailable()` returns `{ available: true, library }` or
+`{ available: false, reason }` without throwing, so you can fall back:
+
+```ts
+const { connect } = isNativeAvailable().available
+  ? await import('@fast-firebird/native')
+  : await import('@fast-firebird/core');
+```
+
+### Native-only options
+
+| Option | Meaning |
+|---|---|
+| `clientLibrary` | Path of the client library to load. |
+| `fetchMode` | `'hybrid'` (default), `'async'` or `'sync'`; see below. |
+| `config` | Extra `firebird.conf`-style lines for this attachment (`isc_dpb_config`). |
+
+`wireCrypt`, `wireCompression` and `authPlugin`/`authPlugins` are passed to
+fbclient as configuration (`WireCrypt`, `WireCompression`, `AuthClient`).
+
+### How rows are fetched
+
+Each asynchronous call into the client library goes through the libuv thread
+pool, which costs tens of microseconds. Fetching every row that way is about
+25 times slower than reading rows from fbclient's buffer synchronously. The
+default `fetchMode: 'hybrid'` fetches the first row of each batch
+asynchronously (that is when the client usually waits for the network) and the
+rest of the batch synchronously. fbclient can still refill its buffer in the
+middle of a batch and block the event loop for one network round trip. If that
+matters more than throughput, use `fetchMode: 'async'`.
+
+## Not supported yet
+
+| Feature | Status |
+|---|---|
+| Lazy `Blob` handles (`blobs: 'lazy'`), blob read-ahead | Not yet: only `blobs: 'eager'`. Blob parameters (string, Buffer, stream) work. |
+| `executeBatch` | Runs one execute per row (the binding has no batch API). No `continueOnError`. |
+| `Pool` | Not yet. |
+| Error codes | `gdsCode`/`sqlState` are filled in only for common errors (cancel, login, key violations, deadlock, lock conflict, conversion, connection loss): the binding only exposes the error text. |
+| Non-ASCII text **inside SQL** with `charset: 'NONE'` or `'WIN1252'` | SQL text is sent as UTF-8. Pass such values as parameters. |
+| String or Buffer parameters over 32765 bytes | Use a BLOB column. |
+| Services API, `resetSession`, `roundTrips` | Not available. |
+
+Statement timeouts and `AbortSignal` cancellation work, through fbclient's
+cancel call.
