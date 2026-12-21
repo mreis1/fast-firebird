@@ -5,6 +5,7 @@ import type { TransactionOptions } from '../protocol/transaction.js';
 import type { QueryResult, Row } from '../api/session.js';
 import type { QueryParams } from '../api/named-params.js';
 import type { BatchOptions, BatchResult, BatchRows } from '../api/batch.js';
+import { poolAcquireTracer, poolReleaseChannel, type PoolAcquireTraceContext, type PoolReleaseMessage } from '../api/diagnostics.js';
 import { runSharedSnapshot, type SharedSnapshot, type SharedSnapshotOptions } from './snapshot.js';
 
 export interface PoolOptions extends ConnectInput {
@@ -108,6 +109,8 @@ export class Pool {
   private waiterCreates = 0;
   private closed = false;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  /** Checkout times, recorded only while a diagnostics subscriber listens. */
+  private readonly checkedOutAt = new WeakMap<Attachment, number>();
 
   constructor(private readonly options: PoolOptions) {
     this.min = Math.max(0, options.min ?? 0);
@@ -230,7 +233,32 @@ export class Pool {
   }
 
   /** Borrow a connection. Remember to `release` it (prefer `use`). */
-  async acquire(): Promise<Attachment> {
+  acquire(): Promise<Attachment> {
+    return poolAcquireTracer.hasSubscribers ? this.tracedAcquire() : this.acquireUntraced();
+  }
+
+  private tracedAcquire(): Promise<Attachment> {
+    const ctx: PoolAcquireTraceContext = {
+      database: this.options.database,
+      host: this.options.host ?? '127.0.0.1',
+      port: this.options.port ?? 3050,
+      max: this.max,
+    };
+    const t0 = performance.now();
+    return poolAcquireTracer.tracePromise(async () => {
+      try {
+        const conn = await this.acquireUntraced();
+        ctx.connection = conn.diagnosticsInfo;
+        ctx.stats = this.stats();
+        this.checkedOutAt.set(conn, performance.now());
+        return conn;
+      } finally {
+        ctx.waitMs = performance.now() - t0;
+      }
+    }, ctx);
+  }
+
+  private async acquireUntraced(): Promise<Attachment> {
     if (this.closed) throw new Error('Pool is closed');
     this.ensureSweep();
 
@@ -292,6 +320,7 @@ export class Pool {
   /** Return a borrowed connection to the pool (or discard if unhealthy). */
   release(conn: Attachment): void {
     if (!this.inUse.delete(conn)) return; // not ours / double release
+    if (poolReleaseChannel.hasSubscribers) this.publishRelease(conn);
     if (this.closed || !conn.isAlive) {
       void conn.disconnect().catch(() => undefined);
       this.serveWaiters();
@@ -302,6 +331,18 @@ export class Pool {
       return;
     }
     this.park(conn, this.statementCacheMode === 'clear-on-release');
+  }
+
+  private publishRelease(conn: Attachment): void {
+    const at = this.checkedOutAt.get(conn);
+    this.checkedOutAt.delete(conn);
+    const stats = this.stats();
+    // Out of `inUse` already but not parked yet: count it as still in use.
+    stats.inUse++;
+    stats.total++;
+    const msg: PoolReleaseMessage = { connection: conn.diagnosticsInfo, stats };
+    if (at !== undefined) msg.heldMs = performance.now() - at;
+    poolReleaseChannel.publish(msg);
   }
 
   /**

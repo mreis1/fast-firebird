@@ -331,6 +331,14 @@ export interface FirebirdConnectionOptions {
    */
   statementCacheSize?: number;
 
+  /**
+   * `node:diagnostics_channel` tracing (see the diagnostics guide). The
+   * channels publish only when something subscribes; SQL parameters are
+   * left out of the payloads unless `includeParams` is true (they often hold
+   * personal data).
+   */
+  diagnostics?: { includeParams?: boolean };
+
   /** @internal Deterministic SRP ephemeral seed — testing only. */
   srpSeed?: Buffer;
 }
@@ -388,6 +396,8 @@ export interface ResolvedOptions {
   charsetOverrides: Record<string, string> | undefined;
   transliterations: CharsetPage[] | undefined;
   statementCacheSize: number;
+  /** Put SQL parameters in diagnostics_channel payloads. */
+  diagnosticsIncludeParams: boolean;
   srpSeed: Buffer | undefined;
 }
 
@@ -472,6 +482,7 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     charsetOverrides: raw.charsetOverrides,
     transliterations: raw.transliterations,
     statementCacheSize: clamp(raw.statementCacheSize ?? 64, 0, 10_000),
+    diagnosticsIncludeParams: raw.diagnostics?.includeParams === true,
     srpSeed: raw.srpSeed,
   };
 }

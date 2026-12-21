@@ -33,6 +33,17 @@ import { executeScript, type ExecuteScriptOptions, type ScriptExecutionResult } 
 import { EventChannel, type EventListener } from '../events/events.js';
 import { rewriteNamedParams, type QueryParams } from './named-params.js';
 import { executeBatchStatement, type BatchOptions, type BatchResult, type BatchRows } from './batch.js';
+import {
+  connectTracer,
+  queryTracer,
+  traceQuery,
+  traceStream,
+  traceTransaction,
+  transactionTracer,
+  type ConnectMode,
+  type ConnectTraceContext,
+  type DiagnosticsConnectionInfo,
+} from './diagnostics.js';
 
 export type ConnectInput = FirebirdConnectionOptions & LegacyOptionAliases;
 
@@ -52,6 +63,7 @@ export class Attachment {
   private currentHandshake: HandshakeResult;
   private currentDbHandle: number;
   private currentSession: SessionContext;
+  private diagInfo: DiagnosticsConnectionInfo | null = null;
 
   private constructor(
     wire: WireConnection,
@@ -78,6 +90,17 @@ export class Attachment {
   /** Server-side database handle on the current connection. */
   get dbHandle(): number {
     return this.currentDbHandle;
+  }
+
+  /** @internal Connection descriptor for diagnostics_channel payloads (built on first use). */
+  get diagnosticsInfo(): DiagnosticsConnectionInfo {
+    return (this.diagInfo ??= {
+      database: this.options.database,
+      host: this.options.host,
+      port: this.options.port,
+      user: this.options.user,
+      protocolVersion: this.currentHandshake.protocolVersion,
+    });
   }
 
   /** @internal */
@@ -139,8 +162,11 @@ export class Attachment {
 
   static async open(raw: ConnectInput, mode: 'attach' | 'create' = 'attach'): Promise<Attachment> {
     const opts = resolveOptions(raw);
-    const { wire, hs, handle } = await Attachment.establish(opts, mode);
-    return new Attachment(wire, opts, hs, handle);
+    const open = async () => {
+      const { wire, hs, handle } = await Attachment.establish(opts, mode);
+      return new Attachment(wire, opts, hs, handle);
+    };
+    return connectTracer.hasSubscribers ? traceConnect(opts, mode, open, (att) => att) : open();
   }
 
   /**
@@ -226,25 +252,28 @@ export class Attachment {
    */
   async reconnect(): Promise<void> {
     if (this.detached) throw new Error('Attachment already closed');
-    await this.withLock(async () => {
-      this.currentGeneration++;
-      this.eventChannel?.closeAll(new Error('attachment was reconnected — event subscriptions are closed'));
-      this.eventChannel = null;
-      this.currentSession.inline?.clear();
-      this.roundTripsBase += this.currentWire.flushCount;
-      try {
-        await detachDatabase(this.currentWire);
-      } catch {
-        // Connection already dead — reconnecting is exactly the cure.
-      } finally {
-        this.currentWire.close();
-      }
-      const { wire, hs, handle } = await Attachment.establish(this.options, 'attach');
-      this.currentWire = wire;
-      this.currentHandshake = hs;
-      this.currentDbHandle = handle;
-      this.currentSession = this.buildSession();
-    });
+    const work = () =>
+      this.withLock(async () => {
+        this.currentGeneration++;
+        this.eventChannel?.closeAll(new Error('attachment was reconnected — event subscriptions are closed'));
+        this.eventChannel = null;
+        this.currentSession.inline?.clear();
+        this.roundTripsBase += this.currentWire.flushCount;
+        try {
+          await detachDatabase(this.currentWire);
+        } catch {
+          // Connection already dead — reconnecting is exactly the cure.
+        } finally {
+          this.currentWire.close();
+        }
+        const { wire, hs, handle } = await Attachment.establish(this.options, 'attach');
+        this.currentWire = wire;
+        this.currentHandshake = hs;
+        this.currentDbHandle = handle;
+        this.currentSession = this.buildSession();
+        this.diagInfo = null;
+      });
+    await (connectTracer.hasSubscribers ? traceConnect(this.options, 'reconnect', work, () => this) : work());
   }
 
   /** Negotiated protocol version (13 = FB3 … 16 = FB4/5). */
@@ -276,7 +305,10 @@ export class Attachment {
    */
   async startTransaction(options?: TransactionOptions): Promise<Transaction> {
     const merged = mergeTransactionOptions(this.options.defaultTransaction, options);
-    const handle = await this.withLock(() => startTransaction(this.wire, this.dbHandle, merged));
+    const start = () => startTransaction(this.wire, this.dbHandle, merged);
+    const handle = await (transactionTracer.hasSubscribers
+      ? traceTransaction(this, 'start', undefined, merged, () => this.withLock(start), (h) => h)
+      : this.withLock(start));
     return new Transaction(this, handle, merged);
   }
 
@@ -323,7 +355,13 @@ export class Attachment {
    * Prepare a statement for repeated execution (pinned outside the LRU
    * cache). Close it when done.
    */
-  async prepare(sql: string): Promise<PreparedStatement> {
+  prepare(sql: string): Promise<PreparedStatement> {
+    return queryTracer.hasSubscribers
+      ? traceQuery(this, 'prepare', sql, undefined, undefined, () => this.prepareUntraced(sql))
+      : this.prepareUntraced(sql);
+  }
+
+  private async prepareUntraced(sql: string): Promise<PreparedStatement> {
     // Rewrite @name → ? once, at prepare time; the ordered names let the
     // statement bind a named-params object on each run.
     const { sql: wireSql, names } = rewriteNamedParams(sql);
@@ -345,7 +383,13 @@ export class Attachment {
   }
 
   /** Run a single statement in its own transaction; returns rows + count. */
-  async run<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): Promise<QueryResult<T>> {
+  run<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): Promise<QueryResult<T>> {
+    return queryTracer.hasSubscribers
+      ? traceQuery(this, 'query', sql, params, undefined, () => this.runUntraced<T>(sql, params, options))
+      : this.runUntraced<T>(sql, params, options);
+  }
+
+  private async runUntraced<T = Row>(sql: string, params: QueryParams, options?: QueryOptions): Promise<QueryResult<T>> {
     if (blobsMayProduceLazy(options?.blobs ?? this.options.blobs)) {
       throw new FirebirdBlobError(
         "lazy blob modes ('lazy', 'lazy-binary', 'lazy-text') require an explicit transaction or a stream — use db.transaction(tx => tx.query(…, {blobs:…})) or db.queryStream(…, {blobs:…}), or override with {blobs:'eager'}",
@@ -356,7 +400,7 @@ export class Attachment {
     try {
       // Through tx.run (not raw runStatement) so a read-only default
       // transaction can auto-upgrade + replay one-shot writes.
-      const result = await tx.run<T>(sql, params, options);
+      const result = await tx.runUntraced<T>(sql, params, options);
       throwIfAborted(options?.signal); // aborted after the statement: roll back, don't commit
       await tx.commit();
       return result;
@@ -394,7 +438,13 @@ export class Attachment {
    * r.rowsAffected; // 3
    * ```
    */
-  async executeBatch(sql: string, rows: BatchRows, options?: BatchOptions): Promise<BatchResult> {
+  executeBatch(sql: string, rows: BatchRows, options?: BatchOptions): Promise<BatchResult> {
+    return queryTracer.hasSubscribers
+      ? traceQuery(this, 'batch', sql, undefined, undefined, () => this.executeBatchUntraced(sql, rows, options))
+      : this.executeBatchUntraced(sql, rows, options);
+  }
+
+  private async executeBatchUntraced(sql: string, rows: BatchRows, options?: BatchOptions): Promise<BatchResult> {
     // Batch is DML by contract — never read-only, even under a read-only
     // defaultTransaction (batches are not upgrade-replayed).
     const tx = await this.startTransaction({ readOnly: false });
@@ -431,7 +481,9 @@ export class Attachment {
    * transaction scoping and error handling.
    */
   executeScript(script: string, options?: ExecuteScriptOptions): Promise<ScriptExecutionResult> {
-    return executeScript(this, script, options);
+    return queryTracer.hasSubscribers
+      ? traceQuery(this, 'script', script, undefined, undefined, () => executeScript(this, script, options))
+      : executeScript(this, script, options);
   }
 
   /**
@@ -459,7 +511,12 @@ export class Attachment {
     if (this.eventChannel === channel) this.eventChannel = null;
   }
 
-  async *queryStream<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): AsyncGenerator<T> {
+  queryStream<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): AsyncGenerator<T> {
+    const rows = this.queryStreamUntraced<T>(sql, params, options);
+    return queryTracer.hasSubscribers ? traceStream(this, sql, params, undefined, rows) : rows;
+  }
+
+  private async *queryStreamUntraced<T = Row>(sql: string, params: QueryParams, options?: QueryOptions): AsyncGenerator<T> {
     throwIfAborted(options?.signal);
     const tx = await this.startTransaction();
     let ok = false;
@@ -597,6 +654,23 @@ export class Attachment {
       }
     });
   }
+}
+
+/** Trace a connect/create/reconnect; `attOf` maps the result to the attachment. */
+function traceConnect<R>(
+  opts: ResolvedOptions,
+  mode: ConnectMode,
+  fn: () => Promise<R>,
+  attOf: (r: R) => Attachment,
+): Promise<R> {
+  const ctx: ConnectTraceContext = { mode, database: opts.database, host: opts.host, port: opts.port, user: opts.user };
+  return connectTracer.tracePromise(async () => {
+    const r = await fn();
+    const att = attOf(r);
+    ctx.connection = att.diagnosticsInfo;
+    ctx.roundTrips = att.wire.flushCount;
+    return r;
+  }, ctx);
 }
 
 /**

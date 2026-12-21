@@ -84,6 +84,7 @@ transaction scoping, the statement-cache metadata-pinning caveat), and the
 - **Blobs** — eager or lazy (per subtype, per column), 64KB segments with cross-blob pipelining, partial reads (`head()`) with resume, streaming reads/writes, read-ahead for streams, batch prefetch, `toFile()`, FB5/FB6 inline blobs (small blobs cost zero round trips)
 - **Types** — every scalar type including DECFLOAT(16/34), INT128, and zone-preserving `ZonedDate`
 - **Transactions** — isolation/read-only/lock-wait options, connection-wide `defaultTransaction`, `restart()`, nested transactions via savepoints, opt-in RO→RW auto-upgrade, `await using` support, FB4+ READ CONSISTENCY and shared snapshots (`pool.mapSnapshot`: consistent parallel reads across connections)
+- **Observability** — `node:diagnostics_channel` tracing channels for queries, streams, batches, scripts, connects, transactions and pool checkouts, each with its round-trip count; APM/OpenTelemetry subscribers need no app change, parameters left out unless opted in, zero cost with no subscriber ([guide](docs/guide/diagnostics.md))
 - **Ecosystem** — connection pool, `POST_EVENT` listener, Services API (server info, gstat, gbak backup/restore, nbackup incremental backup/restore), isql-faithful script runner (client commands processed driver-side: `COMMIT`/`ROLLBACK`, `SET TRANSACTION`, `SET AUTODDL`, `RECONNECT`), Drizzle ORM adapter (with nested transactions, plain-SQL migrator, RDB$ introspection → schema codegen), legacy `CHARSET NONE` transcoding toolkit
 
 ## Queries
