@@ -1,0 +1,37 @@
+/**
+ * @fast-firebird/native — EXPERIMENTAL.
+ *
+ * The @fast-firebird API over the official Firebird client library
+ * (fbclient / libEngine), through the `node-firebird-native-api` N-API
+ * binding. Use it for embedded databases (no server) or when the client
+ * library is a requirement; otherwise prefer the pure-TypeScript
+ * `@fast-firebird/core`, which needs no native code at all.
+ */
+export {
+  connect,
+  createDatabase,
+  connectionString,
+  NativeAttachment,
+  NativeTransaction,
+  NativePreparedStatement,
+  NativeEventListener,
+  type NativeConnectInput,
+  type NativeOptions,
+  type FetchMode,
+} from './attachment.js';
+export { isNativeAvailable } from './binding.js';
+export type { NativeColumn } from './codec.js';
+export {
+  FirebirdError,
+  FirebirdAuthError,
+  FirebirdConnectionError,
+  FirebirdCancelledError,
+  FirebirdStatementTimeoutError,
+  ZonedDate,
+  type QueryResult,
+  type QueryOptions,
+  type Row,
+  type ColumnInfo,
+  type QueryParams,
+  type TransactionOptions,
+} from '@fast-firebird/core';
