@@ -40,7 +40,7 @@ export {
   type NRestoreOptions,
 } from './services/service.js';
 export type { QueryResult, Row, QueryOptions, ColumnInfo } from './api/session.js';
-export { Blob, prefetchBlobs } from './api/blob.js';
+export { Blob, prefetchBlobs, type BlobHandle } from './api/blob.js';
 export {
   DIAGNOSTICS_CHANNELS,
   type DiagnosticsConnectionInfo,

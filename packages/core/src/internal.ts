@@ -9,7 +9,17 @@
  * duplicating them. Nothing here touches the socket path, and importing the
  * main entry does not load this module.
  */
-export { resolveOptions, type ResolvedOptions, NUMERICS_MODES, oneOf, resolveDatesMode, clampTimeout } from './api/options.js';
+export {
+  resolveOptions,
+  type ResolvedOptions,
+  NUMERICS_MODES,
+  oneOf,
+  resolveDatesMode,
+  clampTimeout,
+  blobsMayProduceLazy,
+  resolveReadAhead,
+  type ResolvedReadAhead,
+} from './api/options.js';
 export { normalizeParams, rewriteNamedParams, bindNamedParams, isNamedParams, isEmptyParamsObject } from './api/named-params.js';
 export { ParamBuffer } from './protocol/buffers.js';
 export { buildTpb, mergeTransactionOptions } from './protocol/transaction.js';

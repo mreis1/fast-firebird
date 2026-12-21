@@ -99,6 +99,43 @@ await pool.use(async (conn) => { /* conn: NativeAttachment */ });
 | Broken connections | A call that fails with a connection-loss error sets `isAlive` to `false`, and the pool discards the connection at release. |
 | Diagnostics | `fast-firebird:pool:acquire` / `pool:release` fire. The connection is described from the pool options, with `protocolVersion: 0`. |
 
+### Blobs
+
+Blob columns work as in core (see [Blobs](./blobs)): eager by default (memos
+as strings, binary blobs as Buffers), or lazy handles with `blobs: 'lazy'`,
+`'lazy-binary'`, `'lazy-text'` or the per-column form. Import `Blob` and
+`prefetchBlobs` from `@fast-firebird/native`, not from core: native handles are
+a separate class with the same methods (`buffer`, `text`, `stream`, `toFile`,
+`size`, `head`, `close`, `Blob.prefetch`). Code that must accept handles from
+either package can use core's `BlobHandle` type.
+
+```ts
+import { connect, type Blob } from '@fast-firebird/native';
+
+await db.transaction(async (tx) => {
+  for await (const row of tx.queryStream('select id, photo from docs', [], { blobs: 'lazy-binary', blobReadAhead: 2 })) {
+    await (row.PHOTO as Blob).toFile(`out/${row.ID}.jpg`);
+  }
+});
+```
+
+The rules are the same as in core: handles belong to their transaction (a
+handle used after commit or rollback throws `FirebirdBlobError`), lazy modes
+need `tx.query`, `tx.queryStream`, `db.queryStream` or a prepared statement
+run in a transaction, reads use `blobReadChunkSize` bytes per segment, streams
+apply backpressure, and destroying a stream early closes the blob. Charset
+handling (including `charset: 'NONE'` with `charsetNoneEncoding` or a
+`transcodeAdapter`) applies to `text()` exactly as for eager memos.
+
+What differs from core:
+
+| | Core | Native |
+|---|---|---|
+| `prefetchBlobs` / `Blob.prefetch` | one pipelined burst over the wire | the blobs are read one after another in one locked section (the client library has no cross-blob pipelining); afterwards reads are served from memory, as in core |
+| `blobReadAhead` | prefetch slices over the wire | prefetch slices through the client library; they run on the libuv thread pool, so they overlap your own JS work |
+| Column names qualified with a FROM alias (`'A.DOC'`) | match the FROM alias | match the relation name (`'DOCS.DOC'`): the client library does not report FROM aliases |
+| FB5 inline blobs (`maxInlineBlobSize`, `maxBlobCacheSize`) | driver options | ignored: whether small blobs travel with the rows is up to fbclient's own settings (Firebird 5.0.2+ clients) |
+
 ### Native-only options
 
 | Option | Meaning |
@@ -125,7 +162,6 @@ matters more than throughput, use `fetchMode: 'async'`.
 
 | Feature | Status |
 |---|---|
-| Lazy `Blob` handles (`blobs: 'lazy'`), blob read-ahead | Not yet: only `blobs: 'eager'`. Blob parameters (string, Buffer, stream) work. |
 | `executeBatch` | Runs one execute per row (the binding has no batch API). No `continueOnError`. |
 | Error codes | `gdsCode`/`sqlState` are filled in only for common errors (cancel, login, key violations, deadlock, lock conflict, conversion, connection loss): the binding only exposes the error text. |
 | Non-ASCII text **inside SQL** with `charset: 'NONE'` or `'WIN1252'` | SQL text is sent as UTF-8. Pass such values as parameters. |

@@ -8,6 +8,7 @@ import {
   FirebirdStatementTimeoutError,
   ZonedDate,
   type Attachment as CoreAttachment,
+  type BlobsOption,
   type ConnectInput,
   type ExecuteScriptOptions,
   type ParamValue,
@@ -21,6 +22,7 @@ import {
 import {
   NUMERICS_MODES,
   ParamBuffer,
+  blobsMayProduceLazy,
   bindNamedParams,
   buildTpb,
   clampTimeout,
@@ -34,6 +36,7 @@ import {
   resolveCharset,
   resolveDatesMode,
   resolveOptions,
+  resolveReadAhead,
   resolveTextCodec,
   rewriteNamedParams,
   temporalKind,
@@ -43,6 +46,7 @@ import {
 } from '@fast-firebird/core/internal';
 import type * as Fb from 'node-firebird-native-api';
 import { getClient, type NativeClient } from './binding.js';
+import { Blob, NativeBlobPrefetcher, type NativeBlobIo, type NativeBlobScope } from './blob.js';
 import {
   BlobIdParam,
   DecFloatParam,
@@ -96,6 +100,9 @@ const RESULT_OK = 0;
 const RESULT_NO_DATA = 1;
 const RESULT_SEGMENT = 2;
 const FB_CANCEL_RAISE = 3;
+// isc_info_* for IBlob::getInfo
+const INFO_END = 1;
+const INFO_BLOB_TOTAL_LENGTH = 6;
 // isc_info_sql_stmt_*
 const STMT_INSERT = 2;
 const STMT_UPDATE = 3;
@@ -121,6 +128,9 @@ const DPB = {
 };
 
 const BLOB_SEGMENT = 65_535;
+
+const LAZY_NEEDS_TX =
+  "lazy blob modes ('lazy', 'lazy-binary', 'lazy-text') require an explicit transaction or a stream — use db.transaction(tx => tx.query(…, {blobs:…})) or db.queryStream(…, {blobs:…}), or override with {blobs:'eager'}";
 
 interface NStatement {
   sql: string;
@@ -368,6 +378,7 @@ export class NativeAttachment {
   // ── One-shot statements ──────────────────────────────────────────────────
 
   async run<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): Promise<QueryResult<T>> {
+    if (blobsMayProduceLazy(options?.blobs ?? this.options.blobs)) throw new FirebirdBlobError(LAZY_NEEDS_TX);
     throwIfAborted(options?.signal);
     return this.transaction(async (tx) => {
       const r = await tx.run<T>(sql, params, options);
@@ -571,6 +582,10 @@ export class NativeAttachment {
     for (let i = 0; i < params.length; i++) {
       const v = params[i];
       const d = inputs[i]!;
+      if (v instanceof Blob) {
+        // Reading it here would need the operation lock this call already holds.
+        throw new FirebirdError(`Parameter ${i + 1}: a lazy Blob handle cannot be bound directly — pass \`await blob.buffer()\` instead`);
+      }
       if (v != null && d.type === T.BLOB && (typeof v === 'string' || Buffer.isBuffer(v))) {
         const bytes = typeof v === 'string' ? this.codecFor(d, 'blob').encode(v) : v;
         values[i] = await this.writeBlob(tra, chunksOf(bytes));
@@ -617,7 +632,7 @@ export class NativeAttachment {
   async readBlob(tra: Fb.Transaction, id: Uint8Array): Promise<Buffer> {
     const blob = (await this.call((st) => this.handle.openBlobAsync(st, tra, id, 0, undefined)))!;
     const parts: Buffer[] = [];
-    const buf = Buffer.allocUnsafe(BLOB_SEGMENT);
+    const buf = Buffer.allocUnsafe(this.options.blobReadChunkSize);
     const segLen = new Uint32Array(1);
     try {
       for (;;) {
@@ -635,11 +650,13 @@ export class NativeAttachment {
   }
 
   /** Replace blob ids in kept columns with their contents (eager mode). */
-  private async materialize(tra: Fb.Transaction, ns: NStatement, rows: unknown[][], keys: (string | null)[]): Promise<void> {
+  private async materialize(tra: Fb.Transaction, ns: NStatement, rows: unknown[][], shaper: RowShaper): Promise<void> {
+    if (!shaper.hasKeptEagerBlobs) return;
+    const { keys, lazyCol } = shaper;
     for (const row of rows) {
       for (let i = 0; i < row.length; i++) {
         const cell = row[i];
-        if (!(cell instanceof NativeBlobId) || keys[i] === null) continue;
+        if (!(cell instanceof NativeBlobId) || keys[i] === null || lazyCol[i]) continue;
         const data = await this.readBlob(tra, cell.id);
         const codec = ns.outCodecs[i];
         row[i] = cell.subType === 1 && codec ? codec.decode(data) : data;
@@ -647,11 +664,71 @@ export class NativeAttachment {
     }
   }
 
-  private checkBlobMode(q: QueryOptions): void {
-    const mode = q.blobs ?? this.options.blobs;
-    if (mode !== 'eager' && !(typeof mode === 'object' && (mode.default ?? 'eager') === 'eager' && !mode.lazy?.length)) {
-      throw new FirebirdBlobError("@fast-firebird/native supports blobs:'eager' only (lazy Blob handles are not implemented yet)");
-    }
+  /**
+   * @internal Client-library blob primitives bound to `tra`. Handles opened
+   * through it are tracked in `open` so the transaction can release the
+   * ones still open when it ends (core frees them with the transaction too).
+   */
+  blobIo(tra: Fb.Transaction, open: Set<Fb.Blob>): NativeBlobIo {
+    const segLen = new Uint32Array(1);
+    const info = Buffer.alloc(32);
+    return {
+      lock: (fn) => this.withLock(fn),
+      open: async (id) => {
+        const h = (await this.call((st) => this.handle.openBlobAsync(st, tra, id, 0, undefined)))!;
+        open.add(h);
+        return h;
+      },
+      read: async (h, buf) => {
+        const r = await this.call((st) => h.getSegmentAsync(st, buf.length, buf, segLen));
+        if (r === RESULT_OK || r === RESULT_SEGMENT) return segLen[0]!;
+        if (r === RESULT_NO_DATA) return null;
+        throw new FirebirdBlobError(`Unexpected blob read result ${r}`);
+      },
+      close: async (h, alive) => {
+        if (!open.delete(h)) return; // already closed or released with its transaction
+        if (alive && !this.gone) {
+          try {
+            await h.closeAsync(this.status); // releases the interface on success
+            return;
+          } catch {
+            /* fall through: drop our reference */
+          }
+        }
+        try {
+          h.releaseSync();
+        } catch {
+          /* already gone */
+        }
+      },
+      totalLength: async (h) => {
+        await this.call((st) => h.getInfoAsync(st, 1, Uint8Array.of(INFO_BLOB_TOTAL_LENGTH), info.length, info));
+        for (let p = 0; p < info.length && info[p] !== INFO_END; ) {
+          const tag = info[p]!;
+          const len = info.readUInt16LE(p + 1);
+          if (tag === INFO_BLOB_TOTAL_LENGTH) return len === 0 ? 0 : info.readUIntLE(p + 3, Math.min(len, 6));
+          p += 3 + len;
+        }
+        throw new FirebirdBlobError('isc_info_blob_total_length missing from the blob info response');
+      },
+    };
+  }
+
+  /** Lazy-handle scope for one run (null when no kept column is lazy). */
+  private blobScope(tx: NativeTransaction, shaper: RowShaper): NativeBlobScope | null {
+    if (!shaper.hasKeptLazyBlobs) return null;
+    return { io: tx.blobIo, tx: tx.nativeHandle, chunkSize: this.options.blobReadChunkSize, isAlive: () => tx.isUsable };
+  }
+
+  /** Row wrapper turning lazy blob ids into {@link Blob} handles. */
+  private blobWrap(ns: NStatement, shaper: RowShaper, scope: NativeBlobScope | null): ((cell: unknown, i: number) => unknown) | undefined {
+    if (!scope) return undefined;
+    const { lazyCol } = shaper;
+    return (cell, i) => (cell instanceof NativeBlobId && lazyCol[i] ? new Blob(cell.id, cell.subType, scope, ns.outCodecs[i] ?? null) : cell);
+  }
+
+  private newShaper(ns: NStatement, q: QueryOptions): RowShaper {
+    return new RowShaper(ns.outputs, this.options.lowercaseKeys, q, this.options.blobs as BlobsOption);
   }
 
   private fetchCeiling(q: QueryOptions): number {
@@ -681,9 +758,9 @@ export class NativeAttachment {
   }
 
   /** @internal Execute a statement fully (rows materialized). Under the lock. */
-  async executeStatement(tra: Fb.Transaction, ns: NStatement, params: ParamValue[], q: QueryOptions): Promise<QueryResult> {
-    this.checkBlobMode(q);
-    const shaper = new RowShaper(ns.outputs, this.options.lowercaseKeys, q);
+  async executeStatement(tx: NativeTransaction, ns: NStatement, params: ParamValue[], q: QueryOptions): Promise<QueryResult> {
+    const tra = tx.nativeHandle;
+    const shaper = this.newShaper(ns, q);
     const readers = this.readersFor(ns, q);
     const { values, encodeText } = await this.prepareParams(tra, ns, params);
     const { meta, buffer } = ns.formats.encode(values, { inputs: ns.inputs, encodeText, connectionCharsetId: this.connCharsetId });
@@ -717,18 +794,19 @@ export class NativeAttachment {
     } finally {
       scope?.dispose();
     }
-    await this.materialize(tra, ns, rows, shaper.keys);
-    return { rows: rows.map((r) => shaper.shape(r)), rowsAffected, columns: shaper.columns };
+    await this.materialize(tra, ns, rows, shaper);
+    const wrap = this.blobWrap(ns, shaper, this.blobScope(tx, shaper));
+    return { rows: rows.map((r) => shaper.shape(r, wrap)), rowsAffected, columns: shaper.columns };
   }
 
   /** @internal Run one SQL statement through the statement cache. */
-  async runStatement(tra: Fb.Transaction, sql: string, rawParams: QueryParams, q: QueryOptions): Promise<QueryResult> {
+  async runStatement(tx: NativeTransaction, sql: string, rawParams: QueryParams, q: QueryOptions): Promise<QueryResult> {
     const { sql: plain, params } = normalizeParams(sql, rawParams);
     return this.withLock(async () => {
-      const ns = await this.acquireStatement(tra, plain);
+      const ns = await this.acquireStatement(tx.nativeHandle, plain);
       let ok = false;
       try {
-        const r = await this.executeStatement(tra, ns, params, q);
+        const r = await this.executeStatement(tx, ns, params, q);
         ok = true;
         return r;
       } finally {
@@ -737,20 +815,25 @@ export class NativeAttachment {
     });
   }
 
-  /** @internal Stream rows of one statement, batch by batch. */
-  async *streamStatement(tra: Fb.Transaction, sql: string, rawParams: QueryParams, q: QueryOptions): AsyncGenerator<Row> {
-    this.checkBlobMode(q);
+  /**
+   * @internal Stream rows of one statement, batch by batch. Lazy blob
+   * columns become handles; `blobReadAhead` prefetches upcoming rows' blobs
+   * in the background (see NativeBlobPrefetcher).
+   */
+  async *streamStatement(tx: NativeTransaction, sql: string, rawParams: QueryParams, q: QueryOptions): AsyncGenerator<Row> {
+    const tra = tx.nativeHandle;
     const { sql: plain, params } = normalizeParams(sql, rawParams);
     let ns: NStatement | null = null;
     let rs: Fb.ResultSet | null = null;
     let ok = false;
+    let prefetcher: NativeBlobPrefetcher | null = null;
     try {
       const first = await this.withLock(async () => {
         ns = await this.acquireStatement(tra, plain);
-        const shaper = new RowShaper(ns.outputs, this.options.lowercaseKeys, q);
+        const shaper = this.newShaper(ns, q);
         const readers = this.readersFor(ns, q);
         if (!ns.hasCursor) {
-          const r = await this.executeStatement(tra, ns, params, q);
+          const r = await this.executeStatement(tx, ns, params, q);
           return { shaper, readers, done: r.rows as Row[] };
         }
         const { values, encodeText } = await this.prepareParams(tra, ns, params);
@@ -761,21 +844,53 @@ export class NativeAttachment {
       if (first.done) {
         yield* first.done;
       } else {
+        const { shaper } = first;
+        const scope = this.blobScope(tx, shaper);
+        const wrap = this.blobWrap(ns!, shaper, scope);
+        // Lazy-blob read-ahead (query option overrides the connection default).
+        const ra = q.blobReadAhead !== undefined ? resolveReadAhead(q.blobReadAhead) : this.options.blobReadAhead;
+        const raCols: number[] = [];
+        if (scope && ra) {
+          shaper.keys.forEach((k, i) => {
+            if (k != null && shaper.lazyCol[i] && (!ra.columns || ra.columns.includes(k.toLowerCase()))) raCols.push(i);
+          });
+          if (raCols.length > 0) {
+            prefetcher = new NativeBlobPrefetcher(scope.io, scope.chunkSize, ra, scope.isAlive);
+            scope.prefetch = prefetcher;
+          }
+        }
+        let registered = 0;
+        let rowIdx = 0;
         const buf = Buffer.alloc(ns!.outLength);
         const max = this.fetchCeiling(q);
         for (;;) {
           throwIfAborted(q.signal);
           const b = await this.withLock(async () => {
             const batch = await this.fetchBatch(rs!, buf, ns!, first.readers, max);
-            await this.materialize(tra, ns!, batch.rows, first.shaper.keys);
+            await this.materialize(tra, ns!, batch.rows, shaper);
             return batch;
           });
-          for (const r of b.rows) yield first.shaper.shape(r);
+          if (prefetcher) {
+            for (const r of b.rows) {
+              const ids: Uint8Array[] = [];
+              for (const i of raCols) {
+                const c = r[i];
+                if (c instanceof NativeBlobId) ids.push(c.id);
+              }
+              if (ids.length > 0) (prefetcher as NativeBlobPrefetcher).addRow(registered, ids);
+              registered++;
+            }
+          }
+          for (const r of b.rows) {
+            (prefetcher as NativeBlobPrefetcher | null)?.advance(rowIdx++);
+            yield shaper.shape(r, wrap);
+          }
           if (b.eof) break;
         }
       }
       ok = true;
     } finally {
+      (prefetcher as NativeBlobPrefetcher | null)?.close();
       await this.withLock(async () => {
         if (rs && !this.gone) await (rs as Fb.ResultSet).closeAsync(this.status).catch(() => undefined);
         if (ns) this.releaseStatement(ns, ok);
@@ -889,13 +1004,41 @@ export class NativeEventListener extends EventEmitter {
 export class NativeTransaction {
   private finished = false;
   private spDepth = 0;
+  private readonly attGeneration: number;
+  /** Lazy-blob handles opened in this transaction and not yet closed. */
+  private readonly openBlobs = new Set<Fb.Blob>();
+  private io: NativeBlobIo | undefined;
 
   /** @internal */
   constructor(
     private readonly att: NativeAttachment,
     private tra: Fb.Transaction,
     readonly options: TransactionOptions,
-  ) {}
+  ) {
+    this.attGeneration = att.generation;
+  }
+
+  /** @internal True while lazy blob handles of this transaction may be read. */
+  get isUsable(): boolean {
+    return !this.finished && this.att.isAlive && this.att.generation === this.attGeneration;
+  }
+
+  /** @internal Blob primitives bound to this transaction (lazy handles). */
+  get blobIo(): NativeBlobIo {
+    return (this.io ??= this.att.blobIo(this.tra, this.openBlobs));
+  }
+
+  /** The transaction ended: drop our references to still-open blob handles. */
+  private releaseBlobs(): void {
+    for (const h of this.openBlobs) {
+      try {
+        h.releaseSync();
+      } catch {
+        /* already gone */
+      }
+    }
+    this.openBlobs.clear();
+  }
 
   /** The underlying `ITransaction`. */
   get nativeHandle(): Fb.Transaction {
@@ -912,7 +1055,7 @@ export class NativeTransaction {
 
   async run<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): Promise<QueryResult<T>> {
     this.assertActive();
-    return (await this.att.runStatement(this.tra, sql, params, options ?? {})) as QueryResult<T>;
+    return (await this.att.runStatement(this, sql, params, options ?? {})) as QueryResult<T>;
   }
 
   async query<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): Promise<T[]> {
@@ -929,7 +1072,7 @@ export class NativeTransaction {
 
   queryStream<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): AsyncGenerator<T> {
     this.assertActive();
-    return this.att.streamStatement(this.tra, sql, params, options ?? {}) as AsyncGenerator<T>;
+    return this.att.streamStatement(this, sql, params, options ?? {}) as AsyncGenerator<T>;
   }
 
   /** Execute one statement for each parameter row (emulated batch, see Attachment.executeBatch). */
@@ -942,7 +1085,7 @@ export class NativeTransaction {
     try {
       for await (const row of rows as AsyncIterable<QueryParams>) {
         const params = isNamedParams(row) ? bindNamedParams(names, row) : row;
-        const r = await this.att.withLock(() => this.att.executeStatement(this.tra, ns, params, {}));
+        const r = await this.att.withLock(() => this.att.executeStatement(this, ns, params, {}));
         rowsAffected += r.rowsAffected;
         n++;
       }
@@ -971,14 +1114,20 @@ export class NativeTransaction {
 
   async commit(): Promise<void> {
     this.assertActive();
-    await this.att.withLock(() => this.att.call((st) => this.tra.commitAsync(st)));
-    this.finished = true;
+    await this.att.withLock(async () => {
+      await this.att.call((st) => this.tra.commitAsync(st));
+      this.finished = true;
+      this.releaseBlobs();
+    });
   }
 
   async rollback(): Promise<void> {
     this.assertActive();
-    await this.att.withLock(() => this.att.call((st) => this.tra.rollbackAsync(st)));
-    this.finished = true;
+    await this.att.withLock(async () => {
+      await this.att.call((st) => this.tra.rollbackAsync(st));
+      this.finished = true;
+      this.releaseBlobs();
+    });
   }
 
   async commitRetaining(): Promise<void> {
@@ -1039,9 +1188,12 @@ export class NativePreparedStatement {
     this.assertOpen();
     const values = this.bind(params);
     const q = options ?? {};
-    if (tx) return (await this.att.withLock(() => this.att.executeStatement(tx.nativeHandle, this.ns, values, q))) as QueryResult<T>;
+    if (tx) return (await this.att.withLock(() => this.att.executeStatement(tx, this.ns, values, q))) as QueryResult<T>;
+    if (blobsMayProduceLazy(q.blobs ?? this.att.options.blobs)) {
+      throw new FirebirdBlobError("lazy blob modes require an explicit transaction — pass a tx to stmt.run(params, tx, {blobs:'lazy'})");
+    }
     return this.att.transaction(
-      async (t) => (await this.att.withLock(() => this.att.executeStatement(t.nativeHandle, this.ns, values, q))) as QueryResult<T>,
+      async (t) => (await this.att.withLock(() => this.att.executeStatement(t, this.ns, values, q))) as QueryResult<T>,
     );
   }
 

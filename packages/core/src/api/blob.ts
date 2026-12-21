@@ -30,6 +30,23 @@ export interface BlobScope {
 }
 
 /**
+ * The public surface of a lazy blob handle, shared by every backend
+ * (`@fast-firebird/core`'s {@link Blob}, `@fast-firebird/native`'s Blob).
+ * Type against this when code must accept handles from either.
+ */
+export interface BlobHandle {
+  /** Blob subtype: 0 = binary, 1 = text. */
+  readonly subType: number;
+  head(n: number): Promise<Buffer>;
+  close(): Promise<void>;
+  buffer(): Promise<Buffer>;
+  text(encoding?: BufferEncoding): Promise<string>;
+  toFile(path: string): Promise<number>;
+  size(): Promise<number>;
+  stream(opts?: { chunkSize?: number }): Readable;
+}
+
+/**
  * A lazy handle to a Firebird blob. Nothing is fetched until you call a
  * method. VALID ONLY until its transaction closes — Firebird blob ids are
  * transaction-scoped; reading one after commit throws `FirebirdBlobError`.
@@ -38,7 +55,7 @@ export interface BlobScope {
  * server handle open at its position — a later `buffer()`/`stream()` resumes
  * from there instead of re-transferring (segmented blobs are forward-only).
  */
-export class Blob {
+export class Blob implements BlobHandle {
   private cached: Buffer | null = null;
   // Forward cursor (head()/resume): everything read so far + the open handle.
   private consumed: Buffer[] = [];
