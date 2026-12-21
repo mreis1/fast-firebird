@@ -73,6 +73,32 @@ const { connect } = isNativeAvailable().available
   : await import('@fast-firebird/core');
 ```
 
+### Connection pool
+
+`createPool` is core's `Pool` with the native `connect` plugged in: same
+options (`min`, `max`, `acquireTimeoutMs`, `idleTimeoutMs`,
+`validateOnAcquire`, `validateAfterIdleMs`, `statementCache`) and the same
+`acquire` / `release` / `use` / `map` / `query` / `transaction` / `close` /
+`stats` behaviour. `acquire()` returns a `NativeAttachment`.
+
+```ts
+import { createPool } from '@fast-firebird/native';
+
+await using pool = await createPool({ host: 'db.example', database: '/data/app.fdb', user, password, max: 8 });
+const rows = await pool.query('select * from customers where id = ?', [42]);
+await pool.use(async (conn) => { /* conn: NativeAttachment */ });
+```
+
+| Pool option or method | With native connections |
+|---|---|
+| `validateOnAcquire`, `validateAfterIdleMs` | Same: the borrow check is fbclient's `ping`. |
+| `statementCache: 'keep'` / `'clear-on-release'`, `clearStatementCaches()` | Same: frees the native statement cache. A borrowed connection frees it after the operation it is running. |
+| `resetOnRelease` | Not supported: the first `acquire` rejects (no `resetSession()` yet). |
+| `pool.snapshot`, `pool.mapSnapshot` | Not available (type error; shared snapshots are core-only). |
+| `close({ timeoutMs })` | The timeout is ignored: closing waits for each connection's running call. |
+| Broken connections | A call that fails with a connection-loss error sets `isAlive` to `false`, and the pool discards the connection at release. |
+| Diagnostics | `fast-firebird:pool:acquire` / `pool:release` fire. The connection is described from the pool options, with `protocolVersion: 0`. |
+
 ### Native-only options
 
 | Option | Meaning |
@@ -101,11 +127,10 @@ matters more than throughput, use `fetchMode: 'async'`.
 |---|---|
 | Lazy `Blob` handles (`blobs: 'lazy'`), blob read-ahead | Not yet: only `blobs: 'eager'`. Blob parameters (string, Buffer, stream) work. |
 | `executeBatch` | Runs one execute per row (the binding has no batch API). No `continueOnError`. |
-| `Pool` | Not yet. |
 | Error codes | `gdsCode`/`sqlState` are filled in only for common errors (cancel, login, key violations, deadlock, lock conflict, conversion, connection loss): the binding only exposes the error text. |
 | Non-ASCII text **inside SQL** with `charset: 'NONE'` or `'WIN1252'` | SQL text is sent as UTF-8. Pass such values as parameters. |
 | String or Buffer parameters over 32765 bytes | Use a BLOB column. |
-| Services API, `resetSession`, `roundTrips` | Not available. |
+| Services API, `resetSession` (so no pool `resetOnRelease`), `roundTrips` | Not available. |
 
 Statement timeouts and `AbortSignal` cancellation work, through fbclient's
 cancel call.

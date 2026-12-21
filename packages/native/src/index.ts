@@ -19,6 +19,7 @@ export {
   type NativeOptions,
   type FetchMode,
 } from './attachment.js';
+export { createPool, type NativePool, type NativePoolOptions } from './pool.js';
 export { isNativeAvailable } from './binding.js';
 export type { NativeColumn } from './codec.js';
 export {
@@ -34,4 +35,7 @@ export {
   type ColumnInfo,
   type QueryParams,
   type TransactionOptions,
+  type Pool,
+  type PoolSettings,
+  type PoolStats,
 } from '@fast-firebird/core';

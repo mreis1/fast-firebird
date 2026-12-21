@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import {
   FirebirdBlobError,
   FirebirdCancelledError,
+  FirebirdConnectionError,
   FirebirdError,
   FirebirdParamError,
   FirebirdStatementTimeoutError,
@@ -252,6 +253,8 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
  */
 export class NativeAttachment {
   private detached = false;
+  /** A call failed with a connection-loss error: `isAlive` turns false, so a pool discards it. */
+  private broken = false;
   /** Set once the native attachment is gone: no native call may run after it. */
   private gone = false;
   private opChain: Promise<unknown> = Promise.resolve();
@@ -304,7 +307,7 @@ export class NativeAttachment {
   }
 
   get isAlive(): boolean {
-    return !this.detached;
+    return !this.detached && !this.broken;
   }
 
   /** @internal Serialize native calls: one logical operation at a time. */
@@ -320,7 +323,9 @@ export class NativeAttachment {
     try {
       return await fn(this.status);
     } catch (err) {
-      throw translateError(err);
+      const e = translateError(err);
+      if (e instanceof FirebirdConnectionError) this.broken = true;
+      throw e;
     }
   }
 

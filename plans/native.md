@@ -134,11 +134,46 @@ platform default), `fetchMode`, `config` (raw `isc_dpb_config` lines).
 | events (POST_EVENT) | yes (binding's `queueEvent`) |
 | AbortSignal cancel, statementTimeoutMs | yes, emulated with `cancelOperation` (no `IStatement::setTimeout` in the binding) |
 | executeBatch | emulated: one prepared statement, one execute per row (no `IBatch` in the binding); no `continueOnError`, no batch date-string parsing |
-| Pool | not yet (core's `Pool` is typed to core's `Attachment`; see open questions) |
+| Pool | yes: `createPool` = core's `Pool` over `NativeAttachment` (see "Pool" below); no `resetOnRelease`, no `snapshot`/`mapSnapshot` |
 | gdsCode / sqlState on errors | partial: recovered from the message for the codes the driver relies on (cancel, auth, unique/FK violation, deadlock, lock conflict, DSQL, conversion, connection loss) |
 | SQL text in non-UTF-8 connection charsets | the binding accepts SQL only as a JS string sent as UTF-8: non-ASCII literals in SQL text under `charset: 'NONE'`/`WIN1252` are not transliterated as core does — bind them as parameters |
 | String/Buffer params | max 32765 bytes (VARCHAR in a message); core allows 65535 |
 | services API, `resetSession`, `roundTrips`, wire-level options (`srpSeed`, wire crypt plugin choice, inline blobs) | no |
+
+## Pool (decided 2026-12-21: one pool for both backends)
+
+Core's `Pool` is generic: `Pool<C extends PoolableConnection = Attachment, O = PoolOptions>`,
+built with `new Pool(options, connect?)` / `createPool(options, connect?)`. No
+connector means core's wire `connect`, so every existing call is unchanged.
+`@fast-firebird/native` exports `createPool(options)` = core's public
+`createPool(options, connect)` (no `/internal` needed).
+
+```
+  createPool(opts)              @fast-firebird/core      Pool<Attachment, PoolOptions>
+  createPool(opts) ──────────►  createPool(opts, nativeConnect)
+  @fast-firebird/native                                  Pool<NativeAttachment, NativePoolOptions>
+                                  │
+                       pool.ts only touches PoolableConnection:
+                       isAlive, ping, disconnect, clearStatementCache,
+                       query/queryOne/run/execute/executeBatch/transaction/startTransaction,
+                       optional: resetSession, supportsSessionReset, protocolVersion, diagnosticsInfo
+```
+
+| Interface member | Core `Attachment` | `NativeAttachment` | Pool behaviour when absent |
+|---|---|---|---|
+| `isAlive` | socket open, not detached, wire not broken | not detached, no connection-loss error seen (new `broken` flag set in `call`) | required |
+| `ping`, `disconnect`, `clearStatementCache` | op_ping, detach (honours `timeoutMs`), deferred frees + ping | `IAttachment::ping`, detach (ignores `timeoutMs`), frees under the op lock | required |
+| `query`…`transaction`, `startTransaction` | yes | yes | required; `pool.transaction`'s `tx` type is `Awaited<ReturnType<C['startTransaction']>>`, `pool.executeBatch` takes `Parameters<C['executeBatch']>` |
+| `resetSession` / `supportsSessionReset` | FB4+ | absent | `resetOnRelease: true` → the first acquire rejects ("not supported by this connection type") |
+| lazy cache drop (`session.cache.clear()`) | used (frees ride the next packet) | absent | falls back to the async `clearStatementCache()` (serialized by the native op lock) |
+| `diagnosticsInfo` | yes | absent | built from the pool options, `protocolVersion: 0`; host `''` / port `0` when the options have no host |
+| `protocolVersion` | yes | absent | `pool.snapshot`/`mapSnapshot` are typed `this: Pool<Attachment>`; a runtime guard rejects other connections |
+
+Wire users: no change in the acquire/release paths (the connector is one
+extra property read at connect; diagnostics lookups only run with a
+subscriber). Core unit tests: `test/unit/pool-connector.test.ts` (fake
+connection, type-level checks); native: `test/pool.test.ts` (11 tests per
+target, remote fb3–fb6 + embedded).
 
 ## Performance
 
@@ -197,6 +232,7 @@ Results (2026-12-21):
 | Suite | Result |
 |---|---|
 | native suite | 84 passed, 1 skipped (FB4+ types on FB3) — remote fb3, fb4, fb5, fb6 + embedded |
+| native pool suite (`test/pool.test.ts`) | 54 passed, 1 skipped (server-side kill test, remote only) — 11 tests × remote fb3, fb4, fb5, fb6 + embedded |
 | core compat subset (14 files × fb3/4/5/6) | 394 passed, 15 skipped (Temporal: no `globalThis.Temporal` in Node 22), 15 failed — all known gaps: lazy text blob (4), emulated batch date strings (3), 65535 vs 32765 param limit message (4), `roundTrips` counter (4) |
 
 ## Open questions (for the maintainer)
@@ -208,9 +244,10 @@ Results (2026-12-21):
 3. **Upstream requests** (would remove most gaps): expose `IStatus` errors (gds
    codes + SQLSTATE), `IBatch`, `IStatement::setTimeout`, SQL text as
    `Uint8Array` (non-UTF-8 charsets), FB4+ utility interfaces.
-4. **Pool**: generalize core's `Pool` over a small structural `PoolableConnection`
-   interface + injected `connect` (touches core's pool, not the wire path), or
-   ship a minimal pool in native?
+4. ~~**Pool**~~ — closed 2026-12-21: core's `Pool` is generic over
+   `PoolableConnection` + an injected `connect`; native's `createPool` reuses
+   it (see "Pool" above). Follow-up: a native `resetSession()` (needs a cheap
+   server-version check for the FB3 refusal) would enable `resetOnRelease`.
 5. **Lazy blobs**: worth implementing a native `Blob` handle (core's `Blob` is
    wire-bound), or keep native eager-only?
 6. `@fast-firebird/core/internal` is a no-semver subpath. Keep it versioned in
