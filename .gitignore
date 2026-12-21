@@ -19,3 +19,6 @@ MARCIO_NOTES.md
 docs/.vitepress/dist/
 docs/.vitepress/cache/
 docs/api/
+
+# Engineering diary: kept in a separate private repository, cloned here
+/diary/

@@ -83,11 +83,11 @@ function mapType(c: RawColumn): { sqlType: string; builder: (col: string) => str
     case 35:
       return { sqlType: 'TIMESTAMP', builder: (col) => `timestamp('${col}')`, imports: ['timestamp'] };
     case 28:
-      return { sqlType: 'TIME WITH TIME ZONE', builder: (col) => `time('${col}') /* WITH TIME ZONE */`, imports: ['time'] };
+      return { sqlType: 'TIME WITH TIME ZONE', builder: (col) => `time('${col}', { withTimezone: true })`, imports: ['time'] };
     case 29:
       return {
         sqlType: 'TIMESTAMP WITH TIME ZONE',
-        builder: (col) => `timestamp('${col}') /* WITH TIME ZONE */`,
+        builder: (col) => `timestamp('${col}', { withTimezone: true })`,
         imports: ['timestamp'],
       };
     case 14:

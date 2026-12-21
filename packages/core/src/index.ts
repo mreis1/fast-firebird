@@ -2,6 +2,7 @@ export { connect, create as createDatabase, Attachment, type ConnectInput } from
 export { Transaction, type RestartOptions } from './api/transaction.js';
 export { PreparedStatement } from './api/prepared.js';
 export { Pool, createPool, type PoolOptions, type PoolStats } from './pool/pool.js';
+export { SharedSnapshot, type SharedSnapshotOptions } from './pool/snapshot.js';
 export {
   parseScript,
   classifyStatement,
@@ -32,7 +33,9 @@ export type { QueryResult, Row, QueryOptions, ColumnInfo } from './api/session.j
 export { Blob, prefetchBlobs } from './api/blob.js';
 export { ZonedDate } from './types/zoned-date.js';
 export { DEFAULT_LOCK_TIMEOUT_SECONDS, type TransactionOptions, type IsolationLevel } from './protocol/transaction.js';
-export type { ParamValue } from './protocol/msgcodec.js';
+export type { ParamValue, TemporalValue } from './protocol/msgcodec.js';
+export type { NumericsMode } from './types/numeric.js';
+export type { DatesMode } from './types/date-modes.js';
 export {
   rewriteNamedParams,
   FirebirdParamError,
@@ -50,11 +53,20 @@ export {
 } from './api/batch.js';
 export type { FirebirdConnectionOptions, LegacyOptionAliases, WireCryptOption, BlobMode, BlobColumnModes, BlobsOption, BlobReadAheadOption } from './api/options.js';
 export {
+  clearAuthPluginMemory,
+  DEFAULT_AUTH_PLUGINS,
+  DEFAULT_WIRE_CRYPT_PLUGINS,
+  type AuthPluginName,
+  type WireCryptPluginName,
+} from './protocol/negotiate.js';
+export {
   FirebirdError,
   FirebirdAuthError,
   FirebirdConnectionError,
   FirebirdProtocolError,
   FirebirdBlobError,
+  FirebirdCancelledError,
+  FirebirdStatementTimeoutError,
 } from './api/errors.js';
 export type { FirebirdTranscodeAdapter, DecodeContext, EncodeContext } from './charset/decoder.js';
 export {

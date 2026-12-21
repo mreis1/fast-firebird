@@ -94,7 +94,9 @@ describe('buildBatchFormat msglen (engine layout rules)', () => {
   it('tz/blob/decfloat internal lengths', () => {
     // TZ types use the PADDED struct sizes (sizeof, not sum of members).
     expect(buildBatchFormat([desc({ type: SqlType.TIMESTAMP_TZ })]).msglen).toBe(14); // 12 + null
-    expect(buildBatchFormat([desc({ type: SqlType.TIME_TZ })]).msglen).toBe(10); // 8 + null
+    // TIME WITH TIME ZONE is sent as a timestamp_tz message field (as execute
+    // does), so the server anchors the wall time: 12 + null.
+    expect(buildBatchFormat([desc({ type: SqlType.TIME_TZ })]).msglen).toBe(14);
     expect(buildBatchFormat([desc({ type: SqlType.BLOB })]).msglen).toBe(10); // 8 + null
     expect(buildBatchFormat([desc({ type: SqlType.DEC34 })]).msglen).toBe(18); // 16 + null
     expect(buildBatchFormat([desc({ type: SqlType.INT128 })]).msglen).toBe(18);

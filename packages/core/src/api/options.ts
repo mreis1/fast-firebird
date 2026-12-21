@@ -2,6 +2,16 @@ import type { FirebirdTranscodeAdapter } from '../charset/decoder.js';
 import type { CharsetPage } from '../charset/pages.js';
 import type { TransactionOptions } from '../protocol/transaction.js';
 import { WireCryptLevel } from '../protocol/constants.js';
+import { TZ_NAMES } from '../types/timezones.js';
+import type { NumericsMode } from '../types/numeric.js';
+import { requireTemporal, type DatesMode } from '../types/date-modes.js';
+import { FirebirdError } from './errors.js';
+import {
+  resolveAuthPlugins,
+  resolveWireCryptPlugins,
+  type AuthPluginName,
+  type WireCryptPluginName,
+} from '../protocol/negotiate.js';
 
 export type WireCryptOption = 'enabled' | 'disabled' | 'required';
 
@@ -107,13 +117,69 @@ export interface FirebirdConnectionOptions {
   pageSize?: number;
 
   connectTimeoutMs?: number;
+  /**
+   * Fail the connection when the server sends nothing for this long while a
+   * response is awaited (a dead peer, a silent network drop, a stalled
+   * server). The pending operation rejects with `FirebirdConnectionError`,
+   * the socket is closed and `isAlive` turns false. Idle connections never
+   * time out. It must exceed your slowest statement: a long query sends
+   * nothing until it finishes — use `statementTimeoutMs` to bound queries.
+   * Default 0 (wait forever).
+   */
+  socketTimeoutMs?: number;
+  /** TCP keepalive (SO_KEEPALIVE) on the main socket. Default false. */
+  keepAlive?: boolean;
+  /** Idle time before the first keepalive probe (ms); 0 = OS default. Default 0. */
+  keepAliveInitialDelayMs?: number;
+  /**
+   * Default statement timeout for every statement this connection runs
+   * (`QueryOptions.statementTimeoutMs` overrides it per call). On expiry the
+   * statement fails with `FirebirdStatementTimeoutError` and the connection
+   * stays usable. Firebird 4+ enforces it server-side (sent with each
+   * execute); on Firebird 3 the driver emulates it with `op_cancel`. The
+   * clock covers execute and every fetch of a cursor — for a stream, time
+   * your code spends between rows counts too. Not applied to `executeBatch`.
+   * Default 0 (none; the server's own `StatementTimeout` setting still
+   * applies on FB4+).
+   */
+  statementTimeoutMs?: number;
 
   wireCrypt?: WireCryptOption;
   /** zlib wire compression (server needs WireCompression=true). Default off. */
   wireCompression?: boolean;
-  /** Wire-crypt cipher: 'Arc4' (default), 'ChaCha' or 'ChaCha64' (FB4+). */
-  wireCryptPlugin?: 'Arc4' | 'ChaCha' | 'ChaCha64';
-  authPlugin?: 'Srp256' | 'Srp' | 'Legacy_Auth' | 'auto';
+  /**
+   * Wire-crypt cipher choice, matched against the plugins the server lists
+   * after authentication (the first acceptable one wins):
+   *  - unset: `['Arc4', 'ChaCha64', 'ChaCha']` — Arc4 when the server offers
+   *    it (as in earlier releases), else ChaCha64/ChaCha (FB4+);
+   *  - one name: that plugin, falling back to Arc4 if the server lacks it;
+   *  - an array: exactly those plugins, in that order (e.g.
+   *    `['ChaCha64', 'ChaCha']` never settles for Arc4).
+   */
+  wireCryptPlugin?: WireCryptPluginName | WireCryptPluginName[];
+  /**
+   * Put this auth plugin first (the client sends its data up front). Alone,
+   * `'Legacy_Auth'` means Legacy_Auth only. `'auto'` = default order.
+   */
+  authPlugin?: AuthPluginName | 'auto';
+  /**
+   * Ordered allow-list of auth plugins. Default `['Srp256', 'Srp',
+   * 'Legacy_Auth']` (fbclient's default AuthClient). Plugins left out are
+   * never used — even if the server asks for them (a server always appends
+   * its last AuthServer plugin to the negotiation, so this is enforced
+   * client-side). `['Srp256', 'Srp']` excludes the DES-based Legacy_Auth.
+   */
+  authPlugins?: AuthPluginName[];
+  /**
+   * Remember, per host:port and user, the auth plugin the server accepted,
+   * and offer it first next time — saving the round trips spent on a plugin
+   * the server then declines (e.g. a legacy-only account that fails Srp256
+   * and Srp before Legacy_Auth). Only reorders within `authPlugins`, never
+   * overrides an explicit `authPlugin`; if a remembered plugin stops working
+   * the driver forgets it and retries once with the default order.
+   * Default true.
+   */
+  rememberAuthPlugin?: boolean;
 
   blobAsText?: boolean;
   /**
@@ -183,6 +249,62 @@ export interface FirebirdConnectionOptions {
    */
   timeZones?: 'instant' | 'zoned';
 
+  /**
+   * FB4+: the session time zone, sent at attach (`isc_dpb_session_time_zone`).
+   * The server uses it for every naive ⇄ zoned conversion (casting a
+   * WITH TIME ZONE value to plain TIMESTAMP, comparing naive with zoned
+   * values, zoneless parameters under `SET BIND OF TIME ZONE TO LEGACY`) and
+   * for LOCALTIMESTAMP / LOCALTIME / CURRENT_DATE.
+   * - unset (default): the server's OS zone, as before.
+   * - a region name (`'Europe/Lisbon'`) or an offset (`'+02:00'`, `'-03:30'`).
+   *   Region names are checked against Firebird's zone table client-side.
+   * - `'auto'`: this process's zone (`Intl.DateTimeFormat().resolvedOptions().timeZone`),
+   *   resolved when the options are resolved (once per `connect()` / pool
+   *   connection; `reconnect()` reuses it).
+   * Firebird 3 has no time zone support and ignores the item.
+   */
+  sessionTimeZone?: string | 'auto' | null;
+
+  /**
+   * How scale-0 `BIGINT` columns decode:
+   * - 'auto' (default): `number` when within ±(2^53 − 1), else `bigint`.
+   * - 'bigint': always `bigint`.
+   * - 'number': always `number` (lossy beyond 2^53).
+   * SMALLINT/INTEGER are always `number`, INT128 always `bigint`; scaled
+   * NUMERIC/DECIMAL follow `numerics` instead.
+   */
+  int64As?: 'auto' | 'bigint' | 'number';
+
+  /**
+   * How scaled `NUMERIC`/`DECIMAL` columns decode (any storage: SMALLINT,
+   * INTEGER, BIGINT, INT128):
+   * - 'number' (default): JS `number` — lossy beyond 2^53 and subject to
+   *   binary rounding.
+   * - 'string': the exact decimal with every scale digit, as the server's
+   *   own `cast(… as varchar)` prints it: `'12345678901234567.89'`,
+   *   `'123.4500'`, `'-0.05'`.
+   * - 'safe': `number` when it prints back as exactly the stored decimal,
+   *   else the exact string.
+   * Overridable per query (`QueryOptions.numerics`).
+   */
+  numerics?: NumericsMode;
+
+  /**
+   * How DATE / TIME / TIMESTAMP (and WITH TIME ZONE) columns decode:
+   * - 'date' (default): JS `Date` (milliseconds; naive types as local
+   *   wall-clock; zoned types per `timeZones`).
+   * - 'string': exact text in the server's own `cast(… as varchar)` format,
+   *   full 1/10000 s precision: `'2026-12-18'`, `'10:00:00.1234'`,
+   *   `'2026-12-18 10:00:00.1234'`, zoned types add the zone:
+   *   `'2026-12-18 10:00:00.1234 Europe/Lisbon'`.
+   * - 'temporal': `Temporal.PlainDate` / `PlainTime` / `PlainDateTime`;
+   *   zoned types → `Temporal.ZonedDateTime`. Needs `globalThis.Temporal`
+   *   (native or a polyfill you install); connect throws if it is missing.
+   * All three bind back as parameters at full precision. Overridable per
+   * query (`QueryOptions.dates`). `timeZones` applies to 'date' mode only.
+   */
+  dates?: DatesMode;
+
   charsetNoneEncoding?: string;
   transcodeAdapter?: FirebirdTranscodeAdapter;
   charsetOverrides?: Record<string, string>;
@@ -235,10 +357,16 @@ export interface ResolvedOptions {
   lowercaseKeys: boolean;
   pageSize: number;
   connectTimeoutMs: number;
+  socketTimeoutMs: number;
+  keepAlive: boolean;
+  keepAliveInitialDelayMs: number;
+  statementTimeoutMs: number;
   wireCrypt: WireCryptLevel;
   wireCompression: boolean;
-  wireCryptPlugin: string | undefined;
+  wireCryptPlugin: WireCryptPluginName | WireCryptPluginName[] | undefined;
   authPlugin: string | undefined;
+  authPlugins: AuthPluginName[] | undefined;
+  rememberAuthPlugin: boolean;
   blobAsText: boolean;
   blobs: BlobsOption;
   blobReadAhead: ResolvedReadAhead | null;
@@ -247,6 +375,11 @@ export interface ResolvedOptions {
   autoUpgradeReadOnly: boolean;
   defaultTransaction: TransactionOptions;
   timeZones: 'instant' | 'zoned';
+  /** Validated session time zone (`'auto'` already resolved), or null. */
+  sessionTimeZone: string | null;
+  int64As: 'auto' | 'bigint' | 'number';
+  numerics: NumericsMode;
+  dates: DatesMode;
   blobWriteChunkSize: number;
   blobReadChunkSize: number;
   fetchSize: number;
@@ -264,8 +397,36 @@ const WIRE_CRYPT_MAP: Record<WireCryptOption, WireCryptLevel> = {
   required: WireCryptLevel.required,
 };
 
+export const NUMERICS_MODES = ['number', 'safe', 'string'] as const;
+export const DATES_MODES = ['date', 'string', 'temporal'] as const;
+
+/** Validate `dates`; 'temporal' needs the Temporal API right now. @internal */
+export function resolveDatesMode(value: DatesMode | undefined): DatesMode {
+  const mode = oneOf('dates', value, DATES_MODES, 'date');
+  if (mode === 'temporal') requireTemporal();
+  return mode;
+}
+
+/** Validate an enumerated option (undefined → default). @internal */
+export function oneOf<T extends string>(name: string, value: T | undefined, allowed: readonly T[], fallback: T): T {
+  if (value === undefined || value === null) return fallback;
+  if (!allowed.includes(value)) {
+    throw new FirebirdError(`Invalid ${name} option '${String(value)}' (expected ${allowed.map((a) => `'${a}'`).join(', ')})`);
+  }
+  return value;
+}
+
+/** p_sqldata_timeout is an unsigned 32-bit ms count. @internal */
+export function clampTimeout(v: number | undefined): number {
+  if (!v || !Number.isFinite(v) || v <= 0) return 0;
+  return Math.min(Math.ceil(v), 0xffffffff);
+}
+
 /** Normalizes user options (incl. legacy aliases) into internal options. */
 export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAliases): ResolvedOptions {
+  // Fail fast on unknown plugin names (the handshake re-resolves the lists).
+  resolveAuthPlugins(raw.authPlugin ?? raw.pluginName, raw.authPlugins);
+  resolveWireCryptPlugins(raw.wireCryptPlugin);
   const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
   return {
     host: raw.host ?? '127.0.0.1',
@@ -280,10 +441,16 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     lowercaseKeys: raw.lowercaseKeys ?? raw.lowercase_keys ?? false,
     pageSize: raw.pageSize ?? 8192,
     connectTimeoutMs: raw.connectTimeoutMs ?? raw.connectTimeout ?? 10_000,
+    socketTimeoutMs: Math.max(0, raw.socketTimeoutMs ?? 0),
+    keepAlive: raw.keepAlive ?? false,
+    keepAliveInitialDelayMs: Math.max(0, raw.keepAliveInitialDelayMs ?? 0),
+    statementTimeoutMs: clampTimeout(raw.statementTimeoutMs),
     wireCrypt: WIRE_CRYPT_MAP[raw.wireCrypt ?? 'enabled'],
     wireCompression: raw.wireCompression ?? false,
     wireCryptPlugin: raw.wireCryptPlugin,
     authPlugin: raw.authPlugin === 'auto' ? undefined : (raw.authPlugin ?? (raw.pluginName as string | undefined)),
+    authPlugins: raw.authPlugins,
+    rememberAuthPlugin: raw.rememberAuthPlugin ?? true,
     blobAsText: raw.blobAsText ?? false,
     blobs: raw.blobs ?? 'eager',
     blobReadAhead: resolveReadAhead(raw.blobReadAhead),
@@ -291,7 +458,11 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     maxBlobCacheSize: Math.max(0, raw.maxBlobCacheSize ?? 10 * 1024 * 1024),
     autoUpgradeReadOnly: raw.autoUpgradeReadOnly ?? false,
     defaultTransaction: raw.defaultTransaction ?? {},
-    timeZones: raw.timeZones ?? 'instant',
+    timeZones: oneOf('timeZones', raw.timeZones, ['instant', 'zoned'] as const, 'instant'),
+    int64As: oneOf('int64As', raw.int64As, ['auto', 'bigint', 'number'] as const, 'auto'),
+    numerics: oneOf('numerics', raw.numerics, NUMERICS_MODES, 'number'),
+    dates: resolveDatesMode(raw.dates),
+    sessionTimeZone: resolveSessionTimeZone(raw.sessionTimeZone),
     // Wire maximum by default — blob throughput is round-trip-bound.
     blobWriteChunkSize: clamp(raw.blobWriteChunkSize ?? raw.blobChunkSize ?? 65_535, 1, 65_535),
     blobReadChunkSize: clamp(raw.blobReadChunkSize ?? 65_535, 1, 65_535),
@@ -303,4 +474,42 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     statementCacheSize: clamp(raw.statementCacheSize ?? 64, 0, 10_000),
     srpSeed: raw.srpSeed,
   };
+}
+
+let tzNamesUpper: Map<string, string> | undefined;
+
+/**
+ * Validate a `sessionTimeZone` value and return the exact text to send.
+ * Offsets are normalized to `+HH:MM`; region names are matched
+ * case-insensitively against Firebird's zone table and returned in its
+ * canonical spelling. `'auto'` becomes the process zone. @internal
+ */
+export function resolveSessionTimeZone(raw: string | null | undefined): string | null {
+  if (raw == null) return null;
+  let name = raw.trim();
+  if (name.toLowerCase() === 'auto') {
+    name = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  }
+  const off = /^([+-])(\d{1,2}):?(\d{2})$/.exec(name);
+  if (off) {
+    const h = Number(off[2]);
+    const m = Number(off[3]);
+    if (h > 14 || m > 59 || h * 60 + m > 14 * 60) {
+      throw new RangeError(`sessionTimeZone: offset '${raw}' is out of range (-14:00 .. +14:00)`);
+    }
+    return `${off[1]}${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  }
+  if (!tzNamesUpper) {
+    tzNamesUpper = new Map();
+    for (const n of TZ_NAMES) tzNamesUpper.set(n.toUpperCase(), n);
+  }
+  const canonical = tzNamesUpper.get(name.toUpperCase());
+  if (!canonical) {
+    throw new RangeError(
+      `sessionTimeZone: unknown time zone '${raw}'` +
+        (raw.trim().toLowerCase() === 'auto' ? ` (process zone '${name}')` : '') +
+        ` — use a Firebird region name such as 'Europe/Lisbon' or an offset such as '+02:00'`,
+    );
+  }
+  return canonical;
 }

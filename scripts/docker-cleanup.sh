@@ -8,7 +8,8 @@ COMPOSE_FILE="$REPO_ROOT/docker/docker-compose.yml"
 PROJECT=fast-firebird-test
 
 echo "Removing compose project '$PROJECT' (containers, project network, project volumes)..."
-docker compose -p "$PROJECT" -f "$COMPOSE_FILE" down -v --remove-orphans
+# --profile '*' includes opt-in services (fb5snap); they are ours too.
+docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --profile '*' down -v --remove-orphans
 
 # Post-condition check: nothing of ours should remain
 leftovers=$( (docker ps -a --format '{{.Names}}'; docker volume ls --format '{{.Name}}'; docker network ls --format '{{.Name}}') | grep '^fast-firebird-test' || true)

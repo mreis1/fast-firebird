@@ -1,4 +1,4 @@
-export { drizzle, FirebirdDatabase } from './driver.js';
+export { drizzle, FirebirdDatabase, type FirebirdDrizzleConfig } from './driver.js';
 export { FirebirdDialect } from './dialect.js';
 export { FirebirdSession, FirebirdTransaction, FirebirdPreparedQuery } from './session.js';
 
@@ -28,4 +28,4 @@ export {
   text,
   boolean,
 } from 'drizzle-orm/pg-core';
-export { timestamp, date, time, blob, blobText } from './columns.js';
+export { timestamp, date, time, blob, blobText, type FbTemporalConfig } from './columns.js';

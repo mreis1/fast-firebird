@@ -92,3 +92,17 @@ charsetNoneEncoding + charsetOverrides names resolve through pages),
 `@fast-firebird/core/charsets` subpath export, README section. 36 new tests
 (20 unit + 4 integration × FB3/4/5/6); workspace suite 1491 green.
 Phase 2 (iconv → compat addon) waits for the next major.
+
+## SQL text (2026-12-18)
+Statement text, describe names and status-vector strings go through
+`connectionTextCodec` (charset/decoder.ts), installed on the WireConnection by
+the attachment. Connection charset X → whole statement in X. NONE with
+`charsetNoneEncoding`/`transcodeAdapter` → `encodeNoneSql`: only string
+literals (incl. q'..' forms, skipping comments and quoted identifiers) take
+the encoding; identifiers must stay UTF-8 or DDL fails ("unsuccessful metadata
+update" / "string truncation" when the server stores a win1252 identifier in
+the UTF-8 system tables — seen live on FB3–6). NONE unconfigured → UTF-8, as
+before. Incoming NONE text: strict UTF-8 first (metadata names), else the codec
+(echoed user text). Known gap: unconfigured NONE still encodes PARAMETERS as
+latin1, which turns € into 0xAC silently — pre-existing, documented, untouched.
+

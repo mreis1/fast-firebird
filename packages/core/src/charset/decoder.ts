@@ -192,3 +192,111 @@ function codecFor(cs: CharsetInfo, opts: TextCodecOptions): TextCodec {
     encode: (v) => iconv.encode(v, enc),
   };
 }
+
+/**
+ * How text that is not column data crosses the wire: SQL statements going
+ * out, column names and error messages coming back.
+ */
+export interface ConnectionTextCodec {
+  encode(value: string): Buffer;
+  decode(buf: Buffer): string;
+}
+
+const UTF8_TEXT: ConnectionTextCodec = {
+  encode: (v) => Buffer.from(v, 'utf8'),
+  decode: (b) => b.toString('utf8'),
+};
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * The server reads SQL text in the attachment charset and answers in it, so
+ * a WIN1252 connection must send `'10€'` as 3 bytes, not as UTF-8.
+ *
+ * NONE is special. With `charsetNoneEncoding` or a `transcodeAdapter`, SQL
+ * goes out the way parameters do. Without either, it stays UTF-8 (the
+ * historical behavior; latin1 would silently turn `€` into another byte).
+ * Coming back, NONE is a mix: metadata names arrive as UTF-8 while echoed
+ * user text keeps whatever bytes were sent, so valid UTF-8 wins and anything
+ * else goes through the configured codec.
+ */
+export function connectionTextCodec(opts: TextCodecOptions): ConnectionTextCodec {
+  const cs = resolveCharset(opts.connectionCharset || 'UTF8');
+  if (cs.id === CS_NONE) {
+    if (!opts.transcodeAdapter?.text && !opts.charsetNoneEncoding) return UTF8_TEXT;
+    const codec = resolveTextCodec({ charsetId: CS_NONE, sqlType: 'sql' }, { ...opts, charsetOverrides: undefined });
+    return {
+      // Identifiers end up in UTF-8 system tables, so only literals take the
+      // configured encoding (bytes `'…'` exactly as a bound parameter would).
+      encode: (v) => encodeNoneSql(v, (literal) => codec.encode(literal)),
+      decode: (b) => {
+        try {
+          return strictUtf8.decode(b);
+        } catch {
+          const s = codec.decode(b);
+          return typeof s === 'string' ? s : b.toString('latin1');
+        }
+      },
+    };
+  }
+  if (cs.binary || cs.node === 'utf8') return UTF8_TEXT;
+  const codec = codecFor(cs, opts);
+  return {
+    encode: (v) => codec.encode(v),
+    decode: (b) => {
+      const s = codec.decode(b);
+      return typeof s === 'string' ? s : b.toString('utf8');
+    },
+  };
+}
+
+/**
+ * SQL text for a NONE connection: string literals through `encodeLiteral`,
+ * everything else (keywords, identifiers, comments) as UTF-8. Skips comments
+ * and double-quoted identifiers so a quote inside them cannot open a literal,
+ * and understands Firebird's q'{...}' alternative literals. A literal with a
+ * charset introducer (`_UTF8 'x'`) keeps UTF-8 bytes for `_UTF8`.
+ */
+export function encodeNoneSql(sql: string, encodeLiteral: (literal: string) => Buffer): Buffer {
+  const parts: Buffer[] = [];
+  let plainStart = 0;
+  let i = 0;
+  const n = sql.length;
+  const flushPlain = (end: number) => {
+    if (end > plainStart) parts.push(Buffer.from(sql.slice(plainStart, end), 'utf8'));
+  };
+  while (i < n) {
+    const c = sql[i]!;
+    if (c === '-' && sql[i + 1] === '-') {
+      const nl = sql.indexOf('\n', i);
+      i = nl < 0 ? n : nl + 1;
+    } else if (c === '/' && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      i = end < 0 ? n : end + 2;
+    } else if (c === '"') {
+      i++;
+      while (i < n && !(sql[i] === '"' && sql[i + 1] !== '"')) i += sql[i] === '"' ? 2 : 1;
+      i++;
+    } else if (c === "'" || ((c === 'q' || c === 'Q') && sql[i + 1] === "'" && !/[\w$]/.test(sql[i - 1] ?? ''))) {
+      const start = i;
+      if (c === "'") {
+        i++;
+        while (i < n && !(sql[i] === "'" && sql[i + 1] !== "'")) i += sql[i] === "'" ? 2 : 1;
+        i++;
+      } else {
+        const open = sql[i + 2] ?? '';
+        const close = ({ '(': ')', '[': ']', '{': '}', '<': '>' } as Record<string, string>)[open] ?? open;
+        const end = sql.indexOf(close + "'", i + 3);
+        i = end < 0 ? n : end + 2;
+      }
+      const introducer = /_(\w+)\s*$/.exec(sql.slice(Math.max(plainStart, start - 40), start));
+      if (introducer && /^(UTF8|UNICODE_FSS)$/i.test(introducer[1]!)) continue; // stays in the UTF-8 run
+      flushPlain(start);
+      parts.push(encodeLiteral(sql.slice(start, i)));
+      plainStart = i;
+    } else {
+      i++;
+    }
+  }
+  flushPlain(n);
+  return parts.length === 1 ? parts[0]! : Buffer.concat(parts);
+}

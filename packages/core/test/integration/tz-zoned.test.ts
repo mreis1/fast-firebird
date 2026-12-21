@@ -85,10 +85,13 @@ describe.each(FB_SERVERS.filter((s) => s.version >= 4))('zoned time zones on Fir
     expect(rows).toEqual([{ ID: 1 }]);
   });
 
-  it('plain Date params still bind to TZ columns (existing behavior)', async () => {
-    await instant.execute(`insert into ${t} (id, ts) values (?, ?)`, [2, new Date(2026, 0, 10, 12, 0, 0)]);
+  it('plain Date params bind to TZ columns as their exact instant, zone +00:00', async () => {
+    const d = new Date(2026, 0, 10, 12, 0, 0);
+    await instant.execute(`insert into ${t} (id, ts) values (?, ?)`, [2, d]);
     const [r] = await instant.query(`select ts from ${t} where id = 2`);
-    expect(r!.TS).toBeInstanceOf(Date);
+    expect((r!.TS as Date).getTime()).toBe(d.getTime());
+    const [z] = await zoned.query(`select ts from ${t} where id = 2`);
+    expect((z!.TS as ZonedDate).zone).toBe('+00:00');
   });
 
   it('unknown zone names throw a clear driver-side error', async () => {

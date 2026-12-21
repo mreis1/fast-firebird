@@ -13,6 +13,8 @@ function buildDpb(opts: ResolvedOptions, dpbAuthData: string | null, forCreate: 
   if (opts.role) pb.string(Dpb.sql_role_name, opts.role);
   // FB6+ item — pre-FB6 servers ignore the unknown tag (verified on FB3/FB5).
   if (opts.searchPath) pb.string(Dpb.search_path, opts.searchPath);
+  // FB4+ item — FB3 ignores the unknown tag (verified live).
+  if (opts.sessionTimeZone) pb.string(Dpb.session_time_zone, opts.sessionTimeZone);
   pb.int32(Dpb.process_id, process.pid);
   pb.string(Dpb.process_name, (process.title || 'node').slice(-250));
   if (forCreate) {

@@ -10,8 +10,11 @@ import {
 } from '../protocol/statement.js';
 import { nextFetchCount } from '../protocol/fetch-plan.js';
 import { readBlobs, writeBlob, writeBlobStream } from '../protocol/blob.js';
-import { BlobRef, DecFloatVal, makeColumnReader, type ParamValue } from '../protocol/msgcodec.js';
+import { BlobRef, DecFloatVal, makeColumnReader, type ColumnReader, type ParamValue, type ValueModes } from '../protocol/msgcodec.js';
+import type { NumericsMode } from '../types/numeric.js';
+import { temporalKind, temporalParam, type DatesMode } from '../types/date-modes.js';
 import { encodeDecFloat } from '../types/decfloat.js';
+import { ZonedDate } from '../types/zoned-date.js';
 import { resolveTextCodec, type TextCodec, type TextCodecOptions } from '../charset/decoder.js';
 import { StatementCache } from './statement-cache.js';
 import { expandStarSql } from './expand-star.js';
@@ -22,7 +25,8 @@ import { FirebirdError } from './errors.js';
 import { normalizeParams, type QueryParams } from './named-params.js';
 import type { SqlVarDesc } from '../protocol/info.js';
 import type { WireConnection } from '../protocol/wire.js';
-import { resolveReadAhead, type BlobMode, type BlobReadAheadOption, type BlobsOption, type ResolvedOptions, type ResolvedReadAhead } from './options.js';
+import { CancelScope, throwIfAborted } from './cancel.js';
+import { clampTimeout, NUMERICS_MODES, oneOf, resolveDatesMode, resolveReadAhead, type BlobMode, type BlobReadAheadOption, type BlobsOption, type ResolvedOptions, type ResolvedReadAhead } from './options.js';
 
 export type Row = Record<string, unknown>;
 
@@ -96,6 +100,32 @@ export interface QueryOptions {
    * names are double-quoted (dialect 3). Top-level UNION is not supported.
    */
   expandStar?: boolean;
+  /**
+   * Scaled NUMERIC/DECIMAL decoding for THIS statement, overriding the
+   * connection-level `numerics` ('number' | 'safe' | 'string').
+   */
+  numerics?: NumericsMode;
+  /**
+   * Date/time decoding for THIS statement, overriding the connection-level
+   * `dates` ('date' | 'string' | 'temporal').
+   */
+  dates?: DatesMode;
+  /**
+   * Cancel the statement when this signal aborts. While the statement runs
+   * on the server the driver sends `op_cancel`; the call then rejects with
+   * `FirebirdCancelledError` (`cause` = `signal.reason`) and the connection
+   * stays usable. A signal that fires before the statement reached the wire
+   * rejects without sending anything; for `query`/`run`/`execute` the
+   * implicit transaction is rolled back. Streams check it per batch.
+   */
+  signal?: AbortSignal;
+  /**
+   * Statement timeout for this call in ms, overriding the connection's
+   * `statementTimeoutMs` (0 = none). Rejects with
+   * `FirebirdStatementTimeoutError`. See
+   * `FirebirdConnectionOptions.statementTimeoutMs`.
+   */
+  statementTimeoutMs?: number;
 }
 
 /** A network-op serializer (Attachment.withLock). */
@@ -123,6 +153,37 @@ export interface RunContext {
 }
 
 const EMPTY_RUN: RunContext = { query: {}, txAlive: () => true };
+
+/** Effective statement timeout (ms) for a run: per-call over connection default. */
+function statementTimeout(query: QueryOptions, opts: ResolvedOptions): number {
+  return query.statementTimeoutMs !== undefined ? clampTimeout(query.statementTimeoutMs) : opts.statementTimeoutMs;
+}
+
+/** Timeout the server enforces (p_sqldata_timeout, FB4+ / protocol >= 16). */
+function nativeTimeout(ctx: SessionContext, query: QueryOptions): number {
+  return ctx.wire.protocolVersion >= 16 ? statementTimeout(query, ctx.opts) : 0;
+}
+
+/** Timeout the driver must emulate with op_cancel (Firebird 3). */
+function emulatedTimeout(ctx: SessionContext, query: QueryOptions): number {
+  return ctx.wire.protocolVersion >= 16 ? 0 : statementTimeout(query, ctx.opts);
+}
+
+/**
+ * Run one statement section `fn` under `lock`, honoring the call's
+ * `signal` and (on Firebird 3) the emulated statement timeout.
+ */
+export async function cancellable<T>(ctx: SessionContext, query: QueryOptions, lock: OpLock, fn: () => Promise<T>): Promise<T> {
+  const emulated = emulatedTimeout(ctx, query);
+  if (!CancelScope.needed(query.signal, emulated)) return lock(fn);
+  throwIfAborted(query.signal);
+  const scope = new CancelScope(ctx.wire, query.signal, emulated);
+  try {
+    return await lock(() => scope.run(fn));
+  } finally {
+    scope.dispose();
+  }
+}
 
 /** Fetch ceiling for a run: per-query override (clamped) over the connection default. */
 function fetchCeiling(run: RunContext, opts: ResolvedOptions): number {
@@ -359,17 +420,48 @@ class RowMapper {
   }
 }
 
+/** The connection's value modes (column readers are built with these). */
+function connectionModes(opts: ResolvedOptions): ValueModes {
+  return { int64As: opts.int64As, numerics: opts.numerics, timeZones: opts.timeZones, dates: opts.dates };
+}
+
 /** Prepare a statement and attach its per-column text codecs. */
 export async function prepareInfo(ctx: SessionContext, txHandle: number, sql: string): Promise<PreparedStatementInfo> {
-  const info = await allocateAndPrepare(ctx.wire, ctx.dbHandle, txHandle, sql, 'auto', ctx.opts.timeZones);
+  const info = await allocateAndPrepare(ctx.wire, ctx.dbHandle, txHandle, sql, connectionModes(ctx.opts));
   const outputs = info.description.outputs;
   for (let i = 0; i < outputs.length; i++) {
     const d = outputs[i]!;
     if (isTextType(d.type)) {
-      info.columnReaders[i] = makeColumnReader(d, codecForDesc(d, ctx.opts, 'text'), 'auto', ctx.opts.timeZones);
+      info.columnReaders[i] = makeColumnReader(d, codecForDesc(d, ctx.opts, 'text'));
     }
   }
   return info;
+}
+
+/**
+ * Column readers for one run: the statement's own unless the query
+ * overrides a value mode, in which case a second reader set is built once
+ * and kept with the statement (text readers are mode-independent and shared).
+ */
+function readersFor(ctx: SessionContext, info: PreparedStatementInfo, run: RunContext): ColumnReader[] {
+  const q = run.query;
+  const { opts } = ctx;
+  const sameNumerics = q.numerics === undefined || q.numerics === opts.numerics;
+  const sameDates = q.dates === undefined || q.dates === opts.dates;
+  if (sameNumerics && sameDates) return info.columnReaders;
+  const modes: ValueModes = {
+    ...connectionModes(opts),
+    numerics: sameNumerics ? opts.numerics : oneOf('numerics', q.numerics, NUMERICS_MODES, 'number'),
+    dates: sameDates ? opts.dates : resolveDatesMode(q.dates),
+  };
+  const key = `${modes.numerics}|${modes.dates}`;
+  let readers = info.altReaders?.get(key);
+  if (!readers) {
+    const outputs = info.description.outputs;
+    readers = outputs.map((d, i) => (isTextType(d.type) ? info.columnReaders[i]! : makeColumnReader(d, null, modes)));
+    (info.altReaders ??= new Map()).set(key, readers);
+  }
+  return readers;
 }
 
 /**
@@ -390,6 +482,7 @@ export async function executePrepared(
 ): Promise<QueryResult> {
   const { wire, opts } = ctx;
   const mapper = new RowMapper(ctx, txHandle, info.description.outputs, run);
+  const readers = readersFor(ctx, info, run);
   const { prepared, encodeText } = await prepareParams(ctx, txHandle, info, params);
 
   const stmtType = info.description.stmtType;
@@ -401,16 +494,18 @@ export async function executePrepared(
   const exec = await executeStatement(wire, info, txHandle, prepared, encodeText, {
     fetchSize: isSelect ? fetchCount : undefined,
     recordCounts: wantsRecordCounts(stmtType),
+    readers,
+    timeoutMs: nativeTimeout(ctx, run.query),
   });
 
   // 1. Drain the piggybacked fetch stream (and any follow-up batches).
   const rows: unknown[][] = [];
   if (exec.pendingFetch) {
-    let batch = await readFetchBatch(wire, info);
+    let batch = await readFetchBatch(wire, info, readers);
     rows.push(...batch.rows);
     while (!batch.eof) {
       fetchCount = nextFetchCount(info.rowWidth, maxRows, fetchCount);
-      batch = await fetchRows(wire, info, fetchCount);
+      batch = await fetchRows(wire, info, fetchCount, readers);
       rows.push(...batch.rows);
     }
   } else if (exec.procRow) {
@@ -441,6 +536,9 @@ export async function executePrepared(
 function isBlobStreamSource(v: unknown): v is AsyncIterable<Buffer | string> {
   return typeof v === 'object' && v !== null && typeof (v as AsyncIterable<unknown>)[Symbol.asyncIterator] === 'function';
 }
+
+const isZonedType = (t: number): boolean =>
+  t === SqlType.TIMESTAMP_TZ || t === SqlType.TIMESTAMP_TZ_EX || t === SqlType.TIME_TZ || t === SqlType.TIME_TZ_EX;
 
 /** Validate arity, upload blob params, and build the text encoder. */
 export async function prepareParams(
@@ -480,6 +578,17 @@ export async function prepareParams(
       // Native DECFLOAT encoding: a JS number would otherwise be sent as a
       // binary double (lossy — '0.1' would pick up binary-rounding noise).
       prepared[i] = new DecFloatVal(encodeDecFloat(String(v), d.type === SqlType.DEC16 ? 8 : 16));
+    } else if (v != null && temporalKind(v) !== null) {
+      // Temporal value → exact wire fields (100 µs), zone kept for zoned targets.
+      prepared[i] = temporalParam(v, isZonedType(d.type), i);
+    } else if (v instanceof Date && isZonedType(d.type)) {
+      // A Date is an instant. Bound to a WITH TIME ZONE parameter it is sent
+      // as that instant with zone +00:00, as executeBatch, node-postgres and
+      // Jaybird do. Sent zoneless (blr_timestamp, local wall-clock), the
+      // server would read it in the SESSION time zone: wrong by the gap
+      // between the app's and the session's zones.
+      if (Number.isNaN(v.getTime())) throw new FirebirdError(`Parameter ${i + 1}: invalid Date`);
+      prepared[i] = new ZonedDate(v, '+00:00');
     } else if (v != null && d.type === SqlType.INT128 && typeof v === 'string' && /^[+-]?\d+$/.test(v)) {
       // Integer string bound to INT128 → bigint (native 128-bit wire encoding).
       prepared[i] = BigInt(v);
@@ -606,10 +715,21 @@ export async function* streamRows(
 ): AsyncGenerator<Row> {
   let params: ParamValue[];
   ({ sql, params } = normalizeParams(sql, rawParams));
+  // Cancellation: every execute/fetch section runs through the scope; the
+  // cleanup section (cursor close) and blob read-ahead deliberately do not.
+  const emulated = emulatedTimeout(ctx, run.query);
+  throwIfAborted(run.query.signal);
+  const scope = CancelScope.needed(run.query.signal, emulated) ? new CancelScope(ctx.wire, run.query.signal, emulated) : null;
+  const baseLock = lock;
+  if (scope) {
+    const base = lock;
+    lock = (fn) => base(() => scope.run(fn));
+  }
   if (run.query.expandStar) sql = await lock(() => resolveExpandStar(ctx, txHandle, sql, run));
   const cached = ctx.cache?.get(sql);
   let info: PreparedStatementInfo | null = cached ?? null;
   let mapper: RowMapper | null = null;
+  let readers: ColumnReader[] | null = null;
   let cursorOpen = false;
   let failed = false;
   // Lazy-blob read-ahead (query option overrides the connection default).
@@ -636,17 +756,20 @@ export async function* streamRows(
     const first = await lock(async () => {
       if (!info) info = await prepareInfo(ctx, txHandle, sql);
       mapper = new RowMapper(ctx, txHandle, info.description.outputs, run);
+      readers = readersFor(ctx, info, run);
       const { prepared, encodeText } = await prepareParams(ctx, txHandle, info, params);
       const isSelect = isSelectType(info.description.stmtType);
       const fc = isSelect ? nextFetchCount(info.rowWidth, fetchCeiling(run, ctx.opts), 0) : 0;
       const exec = await executeStatement(ctx.wire, info, txHandle, prepared, encodeText, {
         fetchSize: isSelect ? fc : undefined,
         recordCounts: false,
+        readers,
+        timeoutMs: nativeTimeout(ctx, run.query),
       });
       let batch;
       if (exec.pendingFetch) {
         cursorOpen = true;
-        batch = await readFetchBatch(ctx.wire, info);
+        batch = await readFetchBatch(ctx.wire, info, readers);
       } else {
         batch = { rows: exec.procRow ? [exec.procRow] : [], eof: true };
       }
@@ -659,7 +782,7 @@ export async function* streamRows(
       prefetchCols = mapper!.prefetchableColumns(raCfg.columns);
       if (prefetchCols.length > 0) {
         prefetcher = new BlobPrefetcher(
-          lock,
+          baseLock, // background read-ahead is never the target of a cancel
           ctx.wire,
           txHandle,
           ctx.opts.blobReadChunkSize,
@@ -682,7 +805,7 @@ export async function* streamRows(
     while (!eof) {
       const b = await lock(async () => {
         fc = nextFetchCount(info!.rowWidth, fetchCeiling(run, ctx.opts), fc);
-        const batch = await fetchRows(ctx.wire, info!, fc);
+        const batch = await fetchRows(ctx.wire, info!, fc, readers!);
         await mapper!.materialize(batch.rows);
         return batch;
       });
@@ -698,8 +821,9 @@ export async function* streamRows(
     failed = true;
     throw err;
   } finally {
+    scope?.dispose();
     prefetcher?.close();
-    await lock(async () => {
+    await baseLock(async () => {
       if (!info) return;
       if (cursorOpen) freeStatement(ctx.wire, info.handle, FreeStatement.DSQL_close);
       if (failed) {

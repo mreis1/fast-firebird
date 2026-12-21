@@ -1,9 +1,11 @@
 import { connect, type Attachment, type ConnectInput } from '../api/attachment.js';
+import { FirebirdError } from '../api/errors.js';
 import type { Transaction } from '../api/transaction.js';
 import type { TransactionOptions } from '../protocol/transaction.js';
 import type { QueryResult, Row } from '../api/session.js';
 import type { QueryParams } from '../api/named-params.js';
 import type { BatchOptions, BatchResult, BatchRows } from '../api/batch.js';
+import { runSharedSnapshot, type SharedSnapshot, type SharedSnapshotOptions } from './snapshot.js';
 
 export interface PoolOptions extends ConnectInput {
   /** Connections kept warm even when idle. Default 0. */
@@ -16,6 +18,16 @@ export interface PoolOptions extends ConnectInput {
   idleTimeoutMs?: number;
   /** op_ping each connection on acquire; discard & replace if it fails. Default true. */
   validateOnAcquire?: boolean;
+  /**
+   * Skip that ping when the connection came back to the pool less than this
+   * many ms ago: a connection in steady use was just proven alive by its last
+   * operation, so busy pools save one round trip per checkout. A connection
+   * that dropped in that window fails its first operation instead of being
+   * replaced at acquire. `0` pings on every acquire. Default 1000ms.
+   * (pgbouncer's `server_check_delay` and HikariCP's alive-bypass window work
+   * the same way.)
+   */
+  validateAfterIdleMs?: number;
   /**
    * What happens to a connection's statement cache when it returns to the
    * pool:
@@ -35,6 +47,20 @@ export interface PoolOptions extends ConnectInput {
    *    unconditionally.
    */
   statementCache?: 'keep' | 'clear-on-release';
+  /**
+   * Run `ALTER SESSION RESET` (Firebird 4+) on every connection that comes
+   * back to the pool, before it is parked or handed to a waiter, so no
+   * session state leaks to the next borrower: context variables
+   * (`rdb$set_context('USER_SESSION', …)`), session GTT rows, `SET ROLE`,
+   * `SET TIME ZONE`, `SET BIND`, `SET STATEMENT TIMEOUT`. Costs one round
+   * trip per release, off the borrower's path; prepared statements survive,
+   * and the reset doubles as the liveness check (no borrow ping right after).
+   * A connection whose reset fails — typically a transaction left open — is
+   * discarded instead of reused. Firebird 3 has no such statement: the pool
+   * refuses to open connections there (the first acquire rejects). Default
+   * false.
+   */
+  resetOnRelease?: boolean;
 }
 
 export interface PoolStats {
@@ -72,8 +98,14 @@ export class Pool {
   private readonly acquireTimeoutMs: number;
   private readonly idleTimeoutMs: number;
   private readonly validateOnAcquire: boolean;
+  private readonly validateAfterIdleMs: number;
   private readonly statementCacheMode: 'keep' | 'clear-on-release';
+  private readonly resetOnRelease: boolean;
+  /** Released connections whose session reset is still running (count toward `max`). */
+  private readonly resetting = new Set<Attachment>();
   private pendingCreates = 0;
+  /** The subset of `pendingCreates` started on behalf of queued waiters. */
+  private waiterCreates = 0;
   private closed = false;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -83,16 +115,20 @@ export class Pool {
     this.acquireTimeoutMs = options.acquireTimeoutMs ?? 30_000;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 60_000;
     this.validateOnAcquire = options.validateOnAcquire ?? true;
+    this.validateAfterIdleMs = Math.max(0, options.validateAfterIdleMs ?? 1000);
     this.statementCacheMode = options.statementCache ?? 'keep';
+    this.resetOnRelease = options.resetOnRelease ?? false;
   }
 
   /** Physical connections that exist or are being created. */
   private get size(): number {
-    return this.idle.length + this.inUse.size + this.pendingCreates;
+    return this.idle.length + this.inUse.size + this.resetting.size + this.pendingCreates;
   }
 
+  /** `inUse` includes released connections whose session reset is still running. */
   stats(): PoolStats {
-    return { total: this.idle.length + this.inUse.size, idle: this.idle.length, inUse: this.inUse.size, pending: this.waiters.length };
+    const inUse = this.inUse.size + this.resetting.size;
+    return { total: this.idle.length + inUse, idle: this.idle.length, inUse, pending: this.waiters.length };
   }
 
   /** Warm the pool up to `min` connections. Optional — acquire is lazy anyway. */
@@ -106,14 +142,68 @@ export class Pool {
     this.pendingCreates++;
     try {
       const conn = await this.newConnection();
+      if (this.closed) {
+        void conn.disconnect().catch(() => undefined);
+        return;
+      }
       this.idle.push({ conn, since: Date.now() });
     } finally {
       this.pendingCreates--;
     }
   }
 
-  private newConnection(): Promise<Attachment> {
-    return connect(this.options);
+  private async newConnection(): Promise<Attachment> {
+    const conn = await connect(this.options);
+    if (this.resetOnRelease && !conn.supportsSessionReset) {
+      // Silently skipping the reset would leak session state between
+      // borrowers — exactly what the option promises to prevent.
+      void conn.disconnect().catch(() => undefined);
+      throw new FirebirdError(
+        `resetOnRelease needs Firebird 4 or later (ALTER SESSION RESET); this server speaks wire protocol ${conn.protocolVersion} (Firebird 3) — drop the option for this server`,
+      );
+    }
+    return conn;
+  }
+
+  /**
+   * Open connections for queued waiters while there is spare capacity. Needed
+   * whenever a slot frees up WITHOUT a reusable connection coming back (a dead
+   * one was discarded, a connect failed) — no release would ever wake them.
+   */
+  private serveWaiters(): void {
+    while (!this.closed && this.waiters.length > this.waiterCreates && this.size < this.max) {
+      this.pendingCreates++;
+      this.waiterCreates++;
+      void this.createForWaiter();
+    }
+  }
+
+  private async createForWaiter(): Promise<void> {
+    let conn: Attachment | null = null;
+    let failure: Error | null = null;
+    try {
+      conn = await this.newConnection();
+    } catch (err) {
+      failure = err instanceof Error ? err : new Error(String(err));
+    }
+    this.pendingCreates--;
+    this.waiterCreates--;
+    if (conn) {
+      // Next waiter, else idle; discarded if the pool closed meanwhile. A
+      // brand-new session needs no reset, so this skips release().
+      if (this.closed) {
+        void conn.disconnect().catch(() => undefined);
+        return;
+      }
+      this.park(conn, false);
+      return;
+    }
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      waiter.reject(failure!);
+    }
+    this.serveWaiters();
   }
 
   private ensureSweep(): void {
@@ -156,26 +246,34 @@ export class Pool {
         void entry.conn.disconnect().catch(() => undefined);
         continue;
       }
-      if (this.validateOnAcquire) {
+      if (this.validateOnAcquire && Date.now() - entry.since >= this.validateAfterIdleMs) {
         try {
           await entry.conn.ping();
         } catch {
           this.inUse.delete(entry.conn);
           void entry.conn.disconnect().catch(() => undefined);
+          if (this.closed) break;
           continue;
         }
       }
+      if (this.closed) break; // close() already disconnected it
       return entry.conn;
     }
+    if (this.closed) throw new Error('Pool is closed');
 
     if (this.size < this.max) {
       this.pendingCreates++;
       try {
         const conn = await this.newConnection();
+        if (this.closed) {
+          void conn.disconnect().catch(() => undefined);
+          throw new Error('Pool is closed');
+        }
         this.inUse.add(conn);
         return conn;
       } finally {
         this.pendingCreates--;
+        this.serveWaiters(); // a failed connect frees its slot
       }
     }
 
@@ -196,9 +294,45 @@ export class Pool {
     if (!this.inUse.delete(conn)) return; // not ours / double release
     if (this.closed || !conn.isAlive) {
       void conn.disconnect().catch(() => undefined);
+      this.serveWaiters();
       return;
     }
+    if (this.resetOnRelease) {
+      this.resetThenPark(conn);
+      return;
+    }
+    this.park(conn, this.statementCacheMode === 'clear-on-release');
+  }
+
+  /**
+   * Session reset before reuse. The connection is in neither `idle` nor
+   * `inUse` meanwhile (so it can be neither borrowed nor released twice) but
+   * still counts toward `max`. A cache clear rides the reset's packet.
+   */
+  private resetThenPark(conn: Attachment): void {
+    this.resetting.add(conn);
     const clear = this.statementCacheMode === 'clear-on-release';
+    conn.resetSession({ clearStatementCache: clear }).then(
+      () => {
+        this.resetting.delete(conn);
+        if (this.closed || !conn.isAlive) {
+          void conn.disconnect().catch(() => undefined);
+          this.serveWaiters();
+          return;
+        }
+        this.park(conn, false);
+      },
+      () => {
+        // Open transaction, dead connection, failed reset: never reuse it.
+        this.resetting.delete(conn);
+        void conn.disconnect().catch(() => undefined);
+        this.serveWaiters();
+      },
+    );
+  }
+
+  /** Hand a healthy connection to the next waiter, else park it idle. */
+  private park(conn: Attachment, clear: boolean): void {
     const waiter = this.waiters.shift();
     if (waiter) {
       // Hand-off to a waiter: drop the entries now — the deferred frees ride
@@ -272,6 +406,54 @@ export class Pool {
     return results;
   }
 
+  /** Hard ceiling on open connections (the `max` option). */
+  get maxConnections(): number {
+    return this.max;
+  }
+
+  /**
+   * Firebird 4+: run `fn` with ONE database snapshot shared by several pooled
+   * connections — consistent parallel reads. A leader connection starts a
+   * SNAPSHOT transaction and reads its snapshot number; `snap.use` /
+   * `snap.map` start their transactions on other pooled connections at that
+   * same number (`isc_tpb_at_snapshot_number`), so every participant sees
+   * exactly the same committed data. The leader transaction stays open until
+   * `fn` settles, then commits (rolls back on error); read-only by default.
+   * Throws a clear error on Firebird 3.
+   *
+   * ```ts
+   * const [orders, totals] = await pool.snapshot((snap) =>
+   *   Promise.all([
+   *     snap.use((tx) => tx.query('select * from orders')),
+   *     snap.use((tx) => tx.query('select sum(amount) from order_lines')),
+   *   ]),
+   * );
+   * ```
+   */
+  snapshot<T>(fn: (snap: SharedSnapshot) => Promise<T>, options?: SharedSnapshotOptions): Promise<T> {
+    return runSharedSnapshot(this, fn, options);
+  }
+
+  /**
+   * Firebird 4+: `map` over `items` with every call reading the SAME database
+   * snapshot (see `snapshot`). With `concurrency: n` it uses the leader plus
+   * n−1 pooled connections, one transaction each for all its items.
+   *
+   * ```ts
+   * const parts = await pool.mapSnapshot(ranges, (tx, [lo, hi]) =>
+   *   tx.query('select * from big where id between ? and ?', [lo, hi]),
+   * { concurrency: 4 });
+   * ```
+   */
+  mapSnapshot<T, R>(
+    items: readonly T[],
+    fn: (tx: Transaction, item: T, index: number) => Promise<R>,
+    opts: { concurrency?: number } & SharedSnapshotOptions = {},
+  ): Promise<R[]> {
+    const { concurrency, ...txOptions } = opts;
+    return this.snapshot((snap) => snap.map(items, fn, { concurrency }), txOptions);
+  }
+
   query<T = Row>(sql: string, params: QueryParams = []): Promise<T[]> {
     return this.use((c) => c.query<T>(sql, params));
   }
@@ -303,8 +485,14 @@ export class Pool {
     await this.close();
   }
 
-  /** Close every connection and reject pending waiters. */
-  async close(): Promise<void> {
+  /**
+   * Close every connection and reject pending waiters. Borrowed connections
+   * finish the operation currently on the wire; whatever their borrower issues
+   * next is rejected. `timeoutMs` bounds that wait per connection (see
+   * `Attachment.disconnect`): a connection still busy after it is closed
+   * hard, failing its running operation.
+   */
+  async close(options?: { timeoutMs?: number }): Promise<void> {
     this.closed = true;
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
@@ -314,10 +502,11 @@ export class Pool {
       clearTimeout(w.timer);
       w.reject(new Error('Pool is closing'));
     }
-    const all = [...this.idle.map((e) => e.conn), ...this.inUse];
+    const all = [...this.idle.map((e) => e.conn), ...this.inUse, ...this.resetting];
     this.idle.length = 0;
     this.inUse.clear();
-    await Promise.all(all.map((c) => c.disconnect().catch(() => undefined)));
+    this.resetting.clear();
+    await Promise.all(all.map((c) => c.disconnect(options).catch(() => undefined)));
   }
 }
 

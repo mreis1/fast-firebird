@@ -1,4 +1,5 @@
 import { Socket, connect as netConnect } from 'node:net';
+import { FirebirdConnectionError } from '../api/errors.js';
 import { createDeflate, createInflate, constants as zc, type Deflate, type Inflate } from 'node:zlib';
 
 /**
@@ -17,6 +18,16 @@ export interface TransportOptions {
   connectTimeoutMs?: number;
   /** Disable Nagle (we already coalesce writes ourselves). Default true. */
   noDelay?: boolean;
+  /** Enable TCP keepalive probes (SO_KEEPALIVE). Default false. */
+  keepAlive?: boolean;
+  /** Idle time before the first keepalive probe; 0 = OS default. */
+  keepAliveInitialDelayMs?: number;
+  /**
+   * Fail the transport when a read has waited this long without receiving a
+   * single byte. Only counts while a response is awaited — an idle
+   * connection never times out. 0 (default) = wait forever.
+   */
+  socketTimeoutMs?: number;
 }
 
 class ByteQueue {
@@ -84,6 +95,12 @@ export class Transport {
   private inflater: Inflate | null = null;
   private error: Error | null = null;
   private closed = false;
+  private socketTimeoutMs = 0;
+  /**
+   * Re-armed (refresh, not re-created) every time a read starts waiting; when
+   * it fires with no read waiting, it is ignored.
+   */
+  private readTimer: ReturnType<typeof setTimeout> | null = null;
 
   static async connect(opts: TransportOptions): Promise<Transport> {
     const t = new Transport();
@@ -96,6 +113,8 @@ export class Transport {
       const socket = netConnect({ host: opts.host, port: opts.port });
       this.socket = socket;
       socket.setNoDelay(opts.noDelay ?? true);
+      if (opts.keepAlive) socket.setKeepAlive(true, Math.max(0, opts.keepAliveInitialDelayMs ?? 0));
+      this.socketTimeoutMs = Math.max(0, opts.socketTimeoutMs ?? 0);
 
       const timeoutMs = opts.connectTimeoutMs ?? 10_000;
       const timer = setTimeout(() => {
@@ -107,7 +126,7 @@ export class Transport {
         clearTimeout(timer);
         resolve();
       });
-      socket.once('error', (err) => {
+      socket.on('error', (err) => {
         clearTimeout(timer);
         this.fail(err);
         reject(err);
@@ -174,6 +193,7 @@ export class Transport {
   private fail(err: Error): void {
     if (this.error) return;
     this.error = err;
+    if (this.readTimer) clearTimeout(this.readTimer);
     this.rxWaiter?.reject(err);
     this.rxWaiter = null;
   }
@@ -182,12 +202,41 @@ export class Transport {
   async read(n: number): Promise<Buffer> {
     while (this.rx.length < n) {
       if (this.error) throw this.error;
+      if (this.socketTimeoutMs > 0) this.armReadTimer();
       await new Promise<void>((resolve, reject) => {
         this.rxWaiter = { resolve, reject };
       });
       this.rxWaiter = null;
     }
     return this.rx.take(n);
+  }
+
+  private armReadTimer(): void {
+    if (this.readTimer) {
+      this.readTimer.refresh();
+      return;
+    }
+    this.readTimer = setTimeout(() => this.onSocketTimeout(), this.socketTimeoutMs);
+    this.readTimer.unref?.();
+  }
+
+  /**
+   * No byte arrived within socketTimeoutMs while a response was awaited: the
+   * peer is dead, stalled, or the network dropped silently. Fail every
+   * pending and future read, and drop the socket — the connection is
+   * unusable (its request/response stream can no longer be trusted).
+   */
+  private onSocketTimeout(): void {
+    if (!this.rxWaiter || this.error) return; // idle: nothing was awaited
+    this.fail(
+      new FirebirdConnectionError(
+        `Socket timeout: no data from the server for ${this.socketTimeoutMs}ms (socketTimeoutMs) — connection closed`,
+      ),
+    );
+    this.closed = true;
+    this.deflater?.destroy();
+    this.inflater?.destroy();
+    this.socket.destroy();
   }
 
   /** Bytes currently buffered (readable without awaiting). */
@@ -216,8 +265,13 @@ export class Transport {
     this.socket.write(data);
   }
 
+  /**
+   * Close immediately. A read still awaiting bytes is rejected: no more data
+   * can arrive, so leaving it pending would hang its caller forever.
+   */
   close(): void {
     this.closed = true;
+    this.fail(new Error('Connection closed'));
     this.deflater?.destroy();
     this.inflater?.destroy();
     this.socket.destroy();
@@ -230,6 +284,7 @@ export class Transport {
    */
   endGracefully(timeoutMs = 400): Promise<void> {
     this.closed = true;
+    this.fail(new Error('Connection closed'));
     this.deflater?.destroy();
     this.inflater?.destroy();
     return new Promise<void>((resolve) => {

@@ -1,4 +1,5 @@
 import { Transport } from '../protocol/transport.js';
+import { connectionTextCodec } from '../charset/decoder.js';
 import { WireConnection } from '../protocol/wire.js';
 import { performHandshake, type HandshakeResult } from '../protocol/handshake.js';
 import { attachDatabase, createDatabase, detachDatabase, dropDatabase } from '../protocol/attach.js';
@@ -11,13 +12,23 @@ import {
   type Row,
   type SessionContext,
 } from './session.js';
-import { FirebirdBlobError, FirebirdConnectionError } from './errors.js';
+import { FirebirdAuthError, FirebirdBlobError, FirebirdConnectionError, FirebirdError } from './errors.js';
+import { executeImmediate } from '../protocol/statement.js';
+import { throwIfAborted } from './cancel.js';
 import { StatementCache } from './statement-cache.js';
 import { InlineBlobCache } from './inline-cache.js';
 import { PreparedStatement } from './prepared.js';
 import { Transaction } from './transaction.js';
 import { blobsMayProduceLazy, resolveOptions, type FirebirdConnectionOptions, type LegacyOptionAliases, type ResolvedOptions } from './options.js';
 import { Op } from '../protocol/constants.js';
+import {
+  authMemoryKey,
+  forgetAuthPlugin,
+  preferPlugin,
+  recallAuthPlugin,
+  rememberAuthPlugin,
+  resolveAuthPlugins,
+} from '../protocol/negotiate.js';
 import { executeScript, type ExecuteScriptOptions, type ScriptExecutionResult } from '../script/execute.js';
 import { EventChannel, type EventListener } from '../events/events.js';
 import { rewriteNamedParams, type QueryParams } from './named-params.js';
@@ -28,6 +39,8 @@ export type ConnectInput = FirebirdConnectionOptions & LegacyOptionAliases;
 /** An open database attachment. Obtain via `connect()` or `createDatabase()`. */
 export class Attachment {
   private detached = false;
+  /** Set by the first `disconnect()`; later calls share it. */
+  private closing: Promise<void> | null = null;
   private eventChannel: EventChannel | null = null;
   /** Serializes wire operations — one logical op at a time per connection. */
   private opChain: Promise<unknown> = Promise.resolve();
@@ -92,6 +105,12 @@ export class Attachment {
       wire.inlineBlobSize = options.maxInlineBlobSize;
       wire.onInlineBlob = (txId, blobId, _info, data) => inline!.store(txId, blobId, data);
     }
+    wire.text = connectionTextCodec({
+      connectionCharset: options.charset,
+      charsetNoneEncoding: options.charsetNoneEncoding,
+      transcodeAdapter: options.transcodeAdapter,
+      transliterations: options.transliterations,
+    });
     return {
       wire,
       dbHandle: this.currentDbHandle,
@@ -124,15 +143,45 @@ export class Attachment {
     return new Attachment(wire, opts, hs, handle);
   }
 
-  /** Connect + handshake + attach/create from already-resolved options. */
+  /**
+   * Connect + handshake + attach/create from already-resolved options, with
+   * the remembered auth plugin (per host:port + user) offered first. If that
+   * reordered attempt fails authentication, forget it and retry ONCE in the
+   * configured order — a remembered plugin never turns into a lockout.
+   */
   private static async establish(
     opts: ResolvedOptions,
     mode: 'attach' | 'create',
+  ): Promise<{ wire: WireConnection; hs: HandshakeResult; handle: number }> {
+    const memoKey =
+      opts.rememberAuthPlugin && opts.authPlugin === undefined ? authMemoryKey(opts.host, opts.port, opts.user) : null;
+    const configured = resolveAuthPlugins(opts.authPlugin, opts.authPlugins);
+    const hinted = memoKey ? preferPlugin(configured, recallAuthPlugin(memoKey)) : configured;
+    const reordered = hinted[0] !== configured[0];
+    let result: { wire: WireConnection; hs: HandshakeResult; handle: number };
+    try {
+      result = await Attachment.establishWith(opts, mode, hinted);
+    } catch (err) {
+      if (!reordered || !isAuthFailure(err)) throw err;
+      forgetAuthPlugin(memoKey!);
+      result = await Attachment.establishWith(opts, mode, configured);
+    }
+    if (memoKey) rememberAuthPlugin(memoKey, result.hs.pendingAuth?.plugin ?? result.hs.authPlugin);
+    return result;
+  }
+
+  private static async establishWith(
+    opts: ResolvedOptions,
+    mode: 'attach' | 'create',
+    authPlugins: readonly string[],
   ): Promise<{ wire: WireConnection; hs: HandshakeResult; handle: number }> {
     const transport = await Transport.connect({
       host: opts.host,
       port: opts.port,
       connectTimeoutMs: opts.connectTimeoutMs,
+      socketTimeoutMs: opts.socketTimeoutMs,
+      keepAlive: opts.keepAlive,
+      keepAliveInitialDelayMs: opts.keepAliveInitialDelayMs,
     });
     const wire = new WireConnection(transport);
     try {
@@ -147,7 +196,7 @@ export class Attachment {
           wireCrypt: opts.wireCrypt,
           wireCompression: opts.wireCompression,
           wireCryptPlugin: opts.wireCryptPlugin,
-          authPlugin: opts.authPlugin,
+          authPlugins,
           srpSeed: opts.srpSeed,
         });
         const handle =
@@ -210,6 +259,11 @@ export class Attachment {
   /** Negotiated wire-crypt plugin (Arc4/ChaCha/ChaCha64), or null. */
   get wireCryptPlugin(): string | null {
     return this.handshake.cryptPlugin;
+  }
+
+  /** Auth plugin the server accepted (Srp256, Srp or Legacy_Auth). */
+  get authPlugin(): string {
+    return this.handshake.pendingAuth?.plugin ?? this.handshake.authPlugin;
   }
 
   get wireCompressed(): boolean {
@@ -297,11 +351,13 @@ export class Attachment {
         "lazy blob modes ('lazy', 'lazy-binary', 'lazy-text') require an explicit transaction or a stream — use db.transaction(tx => tx.query(…, {blobs:…})) or db.queryStream(…, {blobs:…}), or override with {blobs:'eager'}",
       );
     }
+    throwIfAborted(options?.signal);
     const tx = await this.startTransaction();
     try {
       // Through tx.run (not raw runStatement) so a read-only default
       // transaction can auto-upgrade + replay one-shot writes.
       const result = await tx.run<T>(sql, params, options);
+      throwIfAborted(options?.signal); // aborted after the statement: roll back, don't commit
       await tx.commit();
       return result;
     } catch (err) {
@@ -397,12 +453,14 @@ export class Attachment {
     return this.eventChannel.subscribe(names);
   }
 
-  /** @internal Called by the channel when its last subscription closes. */
-  detachEventChannel(): void {
-    this.eventChannel = null;
+  /** @internal Called by a channel when it shuts down or fails. */
+  detachEventChannel(channel: EventChannel): void {
+    // A replacement may already be installed — only forget the one that died.
+    if (this.eventChannel === channel) this.eventChannel = null;
   }
 
   async *queryStream<T = Row>(sql: string, params: QueryParams = [], options?: QueryOptions): AsyncGenerator<T> {
+    throwIfAborted(options?.signal);
     const tx = await this.startTransaction();
     let ok = false;
     try {
@@ -425,7 +483,7 @@ export class Attachment {
 
   /** True while the connection is usable (socket open, not detached). */
   get isAlive(): boolean {
-    return !this.detached && this.wire.transport.isOpen;
+    return !this.detached && this.wire.transport.isOpen && !this.wire.broken;
   }
 
   /** Cheap liveness check via op_ping (one round trip). */
@@ -454,35 +512,111 @@ export class Attachment {
     });
   }
 
+  /** True when the server supports `ALTER SESSION RESET` (Firebird 4+, protocol >= 16). */
+  get supportsSessionReset(): boolean {
+    return this.protocolVersion >= 16;
+  }
+
+  /**
+   * `ALTER SESSION RESET` (Firebird 4+), in one round trip and outside any
+   * transaction: clears context variables (`rdb$set_context('USER_SESSION',
+   * …)`), the contents of session-scoped GTTs, the role, the session time
+   * zone, `SET BIND` coercions and session/statement timeouts back to their
+   * values at attach, and runs the database's ON DISCONNECT then ON CONNECT
+   * triggers. Prepared statements (and this connection's statement cache)
+   * survive.
+   *
+   * Fails while a transaction is open on the connection ("Cannot reset user
+   * session / There are open transactions"), leaving the session unchanged.
+   * A failure inside the reset itself shuts the attachment down (SQLSTATE
+   * 08003, `isAlive` false). With `clearStatementCache`, the cached
+   * statements are freed in the same packet.
+   */
+  async resetSession(options?: { clearStatementCache?: boolean }): Promise<void> {
+    if (!this.supportsSessionReset) {
+      throw new FirebirdError(
+        `ALTER SESSION RESET needs Firebird 4 or later; this server speaks wire protocol ${this.protocolVersion} (Firebird 3)`,
+      );
+    }
+    await this.withLock(async () => {
+      // The deferred op_free_statements ride the reset's packet.
+      if (options?.clearStatementCache) this.session.cache?.clear();
+      await executeImmediate(this.wire, 0, 'ALTER SESSION RESET');
+    });
+  }
+
   /** `await using db = await connect(…)` → disconnects at scope exit. */
   async [Symbol.asyncDispose](): Promise<void> {
     await this.disconnect();
   }
 
-  async disconnect(): Promise<void> {
-    if (this.detached) return;
+  /**
+   * Detach and close. Waits for the operation currently on the wire (the
+   * protocol is strictly request/response, so a detach racing it would steal
+   * its reply and strand the caller); work issued afterwards is rejected.
+   *
+   * With `timeoutMs`, that wait is bounded: if the running operation and the
+   * detach have not finished in time (a runaway query, a dead peer), the
+   * socket is closed — the running operation rejects with "Connection
+   * closed" and the server rolls back the attachment's open work when it
+   * notices the dropped connection. Calling again while a disconnect is in
+   * progress returns the same promise.
+   */
+  disconnect(options?: { timeoutMs?: number }): Promise<void> {
+    if (this.closing) return this.closing;
+    if (this.detached) return Promise.resolve();
     this.detached = true;
     this.eventChannel?.closeAll();
     this.eventChannel = null;
-    this.session.inline?.clear();
-    try {
-      await detachDatabase(this.wire);
-    } catch {
-      // Connection already dead — closing the socket is all that's left.
-    } finally {
-      this.wire.close();
-    }
+    const work = this.withLock(async () => {
+      this.session.inline?.clear();
+      try {
+        await detachDatabase(this.wire);
+      } catch {
+        // Connection already dead — closing the socket is all that's left.
+      } finally {
+        this.wire.close();
+      }
+    });
+    const timeoutMs = options?.timeoutMs ?? 0;
+    this.closing = timeoutMs > 0 ? boundedClose(work, timeoutMs, () => this.wire.close()) : work;
+    return this.closing;
   }
 
   /** Drops the attached database file on the server, then closes. */
   async dropDatabase(): Promise<void> {
     if (this.detached) throw new Error('Attachment already closed');
     this.detached = true;
-    try {
-      await dropDatabase(this.wire, this.dbHandle);
-    } finally {
-      this.wire.close();
-    }
+    this.eventChannel?.closeAll();
+    this.eventChannel = null;
+    await this.withLock(async () => {
+      try {
+        await dropDatabase(this.wire, this.dbHandle);
+      } finally {
+        this.wire.close();
+      }
+    });
+  }
+}
+
+/**
+ * Wait for `work` at most `ms`; then force-close (which rejects the pending
+ * read, so the op chain — and `work` — finish promptly) and wait for it.
+ */
+async function boundedClose(work: Promise<void>, ms: number, forceClose: () => void): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      forceClose();
+      resolve();
+    }, ms);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([work, expired]);
+    await work;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -506,4 +640,15 @@ export function connect(options: ConnectInput): Promise<Attachment> {
 
 export function create(options: ConnectInput): Promise<Attachment> {
   return Attachment.open(options, 'create');
+}
+
+/** isc_login (jrd.h msg 152) and isc_login_error (msg 786, "Error occurred during login"). */
+const LOGIN_CODES = new Set([335544472, 335545106]);
+
+/** An authentication refusal (vs network/timeout/other failures). */
+function isAuthFailure(err: unknown): boolean {
+  return (
+    err instanceof FirebirdAuthError ||
+    (err instanceof FirebirdError && err.gdsCode !== undefined && LOGIN_CODES.has(err.gdsCode))
+  );
 }

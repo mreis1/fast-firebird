@@ -485,4 +485,124 @@ re-measured numbers — blob 11–149×). Remaining active M6 work: publish
 `@fast-firebird/core` (LICENSE file, FUNDING, CONTRIBUTING/CoC/SECURITY,
 NOTICE for IDPL-derived generated files, package.json metadata, npm scope +
 provenance publish). README fully caught up 2026-07-15 (all shipped features
-+ ecosystem positioning). See `diary/2026-07-15.md` and `diary/2026-07-16.md`.
++ ecosystem positioning). (Details were in the engineering diary of 2026-07-15/16, now kept separately.)
+
+## Status 2026-12-17 — correctness pass after the node-firebird review
+Reviewed node-firebird 2.14.0 → 2.28.0 (diary 2026-12-17). The comparison was
+worth more for the bugs it exposed here than for features to copy.
+
+Fixed: hangs/crashes on close (connection, pool, event channel); output blobs
+described as `blr_blob2` (FB6 snapshots since Dec 2026 reject the old form);
+TIMESTAMP an hour off on DST-change days; years 0–99 read/written as 19xx.
+
+Open, in order:
+1. ~~SQL text, column names and errors ignore the connection charset~~ —
+   FIXED 2026-12-18 (`connectionTextCodec`; NONE encodes literals only).
+2. ~~`Date` bound to TIMESTAMP WITH TIME ZONE is sent as zoneless local time~~ —
+   FIXED 2026-12-18: `prepareParams` turns a `Date` bound to a zoned parameter
+   into `ZonedDate(date, '+00:00')` (the instant, as executeBatch, pg, Jaybird
+   and node-firebird do). Batch TIME WITH TIME ZONE now sends timestamp_tz
+   like execute (a region-zone ZonedDate disagreed by the DST hour). Not
+   covered, documented: LEGACY bind / DataTypeCompatibility / parameters in
+   expressions (described without a zone). Follow-ups: a `sessionTimeZone`
+   option (isc_dpb_session_time_zone); Drizzle introspects TZ columns as
+   naive `timestamp()`.
+3. DM-12 DONE 2026-12-18: the pool skips the borrow ping for connections
+   released less than `validateAfterIdleMs` (default 1000) ago. Connection-
+   class server errors (SQLSTATE 08xxx, database shutdown) now mark the wire
+   broken, so `isAlive` is false and the pool discards the connection: without
+   that, a server-killed connection failed twice before being replaced.
+4. Feature round, 2026-12-18 (four agents in parallel, each in a git worktree,
+   merged into fix/close-lifecycle; full suite green on FB3-6: core 1926
+   + 23 skipped, drizzle 119):
+   - DM-10 `numerics` ('number'|'safe'|'string') + a real `int64As`; Drizzle
+     numeric()/decimal() now exact strings (behavior change).
+   - DM-13 `dates` ('date'|'string'|'temporal'), 100µs, binds back exactly.
+     Temporal tests need `--harmony-temporal` on Node 22: skipped in CI.
+   - DM-11 AbortSignal cancel (op_cancel outside the op lock),
+     `statementTimeoutMs` (FB4+ server-side, FB3 emulated), `socketTimeoutMs`,
+     keepAlive, bounded `disconnect`/`pool.close`. Found and fixed a
+     response-stream desync: deferred-op errors were thrown instead of
+     dropped, and the cancel reset rode behind queued deferred ops.
+   - DM-19 pool `resetOnRelease` (ALTER SESSION RESET, FB4+; FB3 refused).
+   - DM-21 `sessionTimeZone` (DPB, 'auto' = process zone; FB3 ignores it).
+   - DM-22 Drizzle `withTimezone` / `mode: 'zoned'`; introspection emits it;
+     fixed multi-row inserts casting TZ values to naive timestamp.
+   - DM-15 shared snapshots: `atSnapshotNumber`, `getSnapshotNumber()`,
+     `readCommittedReadConsistency`, `pool.snapshot` / `pool.mapSnapshot`.
+     Fixed a half-written packet when TPB validation threw.
+   - DM-14 `authPlugins` allow-list (enforced client-side), crypt plugin
+     chosen from the server's list (ChaCha-only servers work), accepted
+     plugin remembered per host:port+user (`rememberAuthPlugin`, default on).
+   Open from this round: Drizzle multi-row insert omitting a column fails
+   ("Token unknown"); a borrower's SET TIME ZONE survives release unless
+   `resetOnRelease`; ChaCha as default crypt for a release that may change
+   defaults; executeBatch ignores statementTimeoutMs; audit other
+   "throw while writing a packet" paths.
+   Remaining candidates: DM-16 fbclient, DM-17 WASM, DM-18 diagnostics.
+   Earlier list: exact numerics, query timeouts/cancel, skipping the ping
+   on recently used pool connections, string/Temporal dates, auth/crypt
+   negotiation, shared snapshots, optional fbclient backend. (The WONT DO on
+   #13 was about native *acceleration*; a backend is a separate question.)
+4. Last: re-run benchmarks against a pinned current node-firebird and refresh
+   the migration guide.
+
+**v0.3.0 (2026-12-21)** ships everything below; the final text is in
+`CHANGELOG.md` and the GitHub Release. Draft kept for history:
+
+> **Behavior change (FB4+):** a JS `Date` bound to a `TIMESTAMP/TIME WITH TIME
+> ZONE` parameter is now stored as its exact instant with zone `+00:00`, in
+> every path (query, execute, prepared statements, streams, Drizzle). Before,
+> it was sent as local wall-clock and the server applied the session time
+> zone: with the app in Europe/Paris and the session in UTC,
+> `new Date('2026-12-18T10:00:00Z')` was stored as 11:00 UTC (executeBatch
+> already stored 10:00). Rows written while the two zones differed are off by
+> that gap. When they matched, only the stored zone changes (session zone →
+> `+00:00`): visible in `EXTRACT(HOUR …)`, `cast(… as varchar)` and
+> `timeZones: 'zoned'` reads. Bind a `ZonedDate` to keep a named zone. No
+> compatibility switch. Naive TIMESTAMP/DATE/TIME, reads and FB3 are not
+> affected. Also: executeBatch now stores a region-zone `ZonedDate` into TIME
+> WITH TIME ZONE exactly as execute does.
+>
+> **Pool:** a connection released less than `validateAfterIdleMs` ago (default
+> 1000ms) is borrowed without an `op_ping`, one round trip less per checkout.
+> Set `validateAfterIdleMs: 0` for the previous behavior. Server errors of
+> SQLSTATE class 08 ("connection shutdown", "connection lost") and "database
+> shutdown" now mark the connection dead (`isAlive === false`).
+>
+> **New (all opt-in unless noted):**
+> - `numerics: 'number' | 'safe' | 'string'` for exact NUMERIC/DECIMAL;
+>   `int64As` now works. **Drizzle:** `numeric()`/`decimal()` return exact
+>   strings (`'1234.50'`); `drizzle(client, { numerics: 'number' })` restores
+>   the old values.
+> - `dates: 'date' | 'string' | 'temporal'`: full 1/10000 s precision.
+> - Cancel with `{ signal }` (`FirebirdCancelledError`); `statementTimeoutMs`
+>   (`FirebirdStatementTimeoutError`); `socketTimeoutMs`, `keepAlive`;
+>   `disconnect({ timeoutMs })`, `pool.close({ timeoutMs })`.
+> - Pool `resetOnRelease` (FB4+) and `Attachment.resetSession()`.
+> - `sessionTimeZone` (FB4+), `'auto'` = the app's zone.
+> - Drizzle `timestamp/time(name, { withTimezone: true, mode? })`.
+> - Shared snapshots (FB4+): `pool.mapSnapshot`, `pool.snapshot`,
+>   `tx.getSnapshotNumber()`, `atSnapshotNumber`,
+>   `isolation: 'readCommittedReadConsistency'`.
+> - `authPlugins` allow-list; `wireCryptPlugin` accepts an ordered list and is
+>   chosen from the server's list; the accepted auth plugin is remembered per
+>   host:port and user (on by default; `rememberAuthPlugin: false`).
+>
+> **Behavior changes to note:** `wireCrypt: 'enabled'` against a server with
+> `WireCrypt = Disabled` now connects unencrypted, as fbclient does (it used
+> to fail; `'required'` still fails). Drizzle numerics as above.
+>
+> **Fixes:** a late cancel could desync the response stream ("invalid
+> transaction handle" on a later query); an invalid transaction option left a
+> half-written packet that hung the next operation; Drizzle multi-row
+> inserts into WITH TIME ZONE columns shifted the instant; an empty params
+> object (`{}`) on SQL without `@name` markers threw `FirebirdParamError`
+> instead of running with no parameters (a non-empty object still throws).
+
+Release note: v0.2.0 was tagged before the package.json bump, so its publish
+run found "no new packages" and succeeded without publishing. npm is at 0.1.0.
+v0.3.0 is therefore the first npm release since 0.1.0; its notes point
+readers at the 0.2.0 notes. Release checklist for next time: bump
+package.json versions and CHANGELOG.md in the release PR, merge to main,
+green CI on main, THEN tag + GitHub Release (publish.yml).

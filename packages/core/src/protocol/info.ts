@@ -69,10 +69,10 @@ export class ClumpletReader {
     return v;
   }
 
-  readString(): string {
+  readString(decode: (b: Buffer) => string = (b) => b.toString('utf8')): string {
     const len = this.buf.readUInt16LE(this.pos);
     this.pos += 2;
-    const s = this.buf.toString('utf8', this.pos, this.pos + len);
+    const s = decode(this.buf.subarray(this.pos, this.pos + len));
     this.pos += len;
     return s;
   }
@@ -114,7 +114,7 @@ export const DESCRIBE_INFO_ITEMS = Buffer.from([
 ]);
 
 /** Parse the prepare-describe response buffer into a statement description. */
-export function parseDescribe(buf: Buffer): StatementDescription {
+export function parseDescribe(buf: Buffer, decodeName?: (b: Buffer) => string): StatementDescription {
   const r = new ClumpletReader(buf);
   const desc: StatementDescription = { stmtType: 0 as StmtType, inputs: [], outputs: [] };
   let vars: SqlVarDesc[] = desc.outputs;
@@ -163,19 +163,19 @@ export function parseDescribe(buf: Buffer): StatementDescription {
         current!.nullable = r.readInt() !== 0;
         break;
       case SqlInfo.field:
-        current!.field = r.readString();
+        current!.field = r.readString(decodeName);
         break;
       case SqlInfo.relation:
-        current!.relation = r.readString();
+        current!.relation = r.readString(decodeName);
         break;
       case SqlInfo.relation_alias:
-        current!.relationAlias = r.readString();
+        current!.relationAlias = r.readString(decodeName);
         break;
       case SqlInfo.owner:
-        current!.owner = r.readString();
+        current!.owner = r.readString(decodeName);
         break;
       case SqlInfo.alias:
-        current!.alias = r.readString();
+        current!.alias = r.readString(decodeName);
         break;
       case SqlInfo.truncated:
         throw new FirebirdProtocolError('Statement describe info truncated (too many columns)');

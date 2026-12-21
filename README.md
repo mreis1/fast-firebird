@@ -72,7 +72,7 @@ many of them asserting exact wire round-trip counts, byte-exact blob content
 (SHA-verified), and error-path connection reuse. Design trade-offs are
 documented where you'll hit them (eager-by-default blobs, lazy-handle
 transaction scoping, the statement-cache metadata-pinning caveat), and the
-`plans/` and `diary/` directories record the *why* behind every decision.
+`plans/` directory records the *why* behind every decision.
 
 ## Feature overview
 
@@ -83,7 +83,7 @@ transaction scoping, the statement-cache metadata-pinning caveat), and the
 - **Streaming** — `queryStream` async iterator with batch-level backpressure
 - **Blobs** — eager or lazy (per subtype, per column), 64KB segments with cross-blob pipelining, partial reads (`head()`) with resume, streaming reads/writes, read-ahead for streams, batch prefetch, `toFile()`, FB5/FB6 inline blobs (small blobs cost zero round trips)
 - **Types** — every scalar type including DECFLOAT(16/34), INT128, and zone-preserving `ZonedDate`
-- **Transactions** — isolation/read-only/lock-wait options, connection-wide `defaultTransaction`, `restart()`, nested transactions via savepoints, opt-in RO→RW auto-upgrade, `await using` support
+- **Transactions** — isolation/read-only/lock-wait options, connection-wide `defaultTransaction`, `restart()`, nested transactions via savepoints, opt-in RO→RW auto-upgrade, `await using` support, FB4+ READ CONSISTENCY and shared snapshots (`pool.mapSnapshot`: consistent parallel reads across connections)
 - **Ecosystem** — connection pool, `POST_EVENT` listener, Services API (server info, gstat, gbak backup/restore, nbackup incremental backup/restore), isql-faithful script runner (client commands processed driver-side: `COMMIT`/`ROLLBACK`, `SET TRANSACTION`, `SET AUTODDL`, `RECONNECT`), Drizzle ORM adapter (with nested transactions, plain-SQL migrator, RDB$ introspection → schema codegen), legacy `CHARSET NONE` transcoding toolkit
 
 ## Queries
@@ -247,6 +247,23 @@ await db.query('select * from wide_rows', [], { fetchSize: 50 });
 Fetching is adaptive by default (batches sized from the described row width
 against a byte budget, ramping up across a scan). `fetchSize` — per connection
 or per query — is the ceiling on rows per fetch round trip.
+
+### Cancellation & timeouts
+
+```ts
+await db.query(slowSql, [], { signal: AbortSignal.timeout(5_000) }); // op_cancel → FirebirdCancelledError
+await db.query(slowSql, [], { statementTimeoutMs: 30_000 });         // FirebirdStatementTimeoutError
+const db2 = await connect({ …, statementTimeoutMs: 30_000, socketTimeoutMs: 60_000, keepAlive: true });
+await db2.disconnect({ timeoutMs: 2_000 });                          // never hangs on a runaway query
+```
+
+An aborted signal sends `op_cancel` while the statement runs; the call rejects
+with `FirebirdCancelledError` and the connection stays usable. `statementTimeoutMs`
+(connection default or per call) is enforced by the server on Firebird 4+ and
+emulated with `op_cancel` on Firebird 3. `socketTimeoutMs` fails a connection
+whose server went silent while a response was awaited (idle connections never
+time out). All are off by default. See the
+[queries guide](docs/guide/queries.md#cancellation-and-timeouts).
 
 ## Transactions
 
@@ -487,6 +504,39 @@ Blob transfer is round-trip-bound, so the driver attacks round trips:
   read paths — eager, lazy, streams, read-ahead — consult the inline cache
   first.
 
+## Exact NUMERIC/DECIMAL (`numerics`, `int64As`)
+
+Scaled `NUMERIC`/`DECIMAL` columns decode to `number` by default (lossy beyond
+2^53). Ask for the exact decimal instead, per connection or per query:
+
+```ts
+const db = await connect({ …, numerics: 'string' });   // 'number' (default) | 'safe' | 'string'
+await db.query('select price from items');              // [{ PRICE: '12345678901234567.89' }]
+await db.query(sql, [], { numerics: 'safe' });           // number when exact, else string
+```
+
+`'string'` matches the server's own `cast(… as varchar)` text (`'123.4500'`,
+`'-0.05'`), for SMALLINT/INTEGER/BIGINT/INT128 storage alike. Scale-0 `BIGINT`
+follows `int64As`: `'auto'` (default, `number` when safe, else `bigint`),
+`'bigint'` or `'number'`. The Drizzle adapter uses exact strings for
+`numeric()`. Details in [Data types](docs/guide/types.md).
+
+## Dates as exact strings or Temporal values (`dates`)
+
+A JS `Date` holds milliseconds and cannot show a wall time that a DST change
+skips. `dates: 'string'` returns the server's own text at full 1/10000 s
+precision; `dates: 'temporal'` returns `Temporal.PlainDate` / `PlainTime` /
+`PlainDateTime` / `ZonedDateTime` (needs `globalThis.Temporal`; no polyfill is
+bundled). Both bind back exactly, per connection or per query:
+
+```ts
+const db = await connect({ …, dates: 'string' });   // 'date' (default) | 'string' | 'temporal'
+await db.query('select ts, tsz from log');
+// [{ TS: '2026-03-29 01:30:00.1234', TSZ: '2026-07-01 10:00:00.1234 Europe/Lisbon' }]
+```
+
+Details, formats and batch rules in [Data types](docs/guide/types.md).
+
 ## Zone-preserving time zone types (FB4+)
 
 By default, `TIMESTAMP/TIME WITH TIME ZONE` columns decode to JS `Date` — the
@@ -502,6 +552,25 @@ z.date.toLocaleString('pt-PT', { timeZone: z.zone });  // wall-clock rendering v
 
 await db.execute('insert into events (ts) values (?)',
   [new ZonedDate(new Date('2026-07-13T14:30:00Z'), 'Europe/Lisbon')]);  // round-trips zone + instant
+```
+
+A plain `Date` bound to a `WITH TIME ZONE` parameter is stored as its exact
+instant with zone `+00:00`, in every path (query, prepared, batch, Drizzle),
+whatever the process and session time zones. **Changed in 0.3.0:** earlier
+versions sent it as local wall-clock and let the server apply the session zone,
+which was off by the gap between the two zones. A `Date` bound to a naive
+`TIMESTAMP`/`DATE`/`TIME` uses its local wall-clock components. Details and
+limits in [Data types](docs/guide/types.md).
+
+`sessionTimeZone` sets the session time zone at attach (FB4+; FB3 ignores it):
+`'auto'` (the process zone, like Jaybird's default), a region name such as
+`'Europe/Lisbon'` (validated client-side) or an offset such as `'+02:00'`.
+The server uses it for `LOCALTIMESTAMP`/`CURRENT_DATE` and every naive ⇄
+zoned conversion; unset (the default) leaves the server's OS zone. It
+survives `reconnect()` and applies to every pooled connection.
+
+```ts
+const db = await connect({ …, sessionTimeZone: 'auto' });
 ```
 
 Named zones come from a table generated from the Firebird source (637 zones,
@@ -567,6 +636,14 @@ milliseconds instead of blocking for its whole lock wait. The price is a
 re-prepare per statement on the next checkout — keep the default (`'keep'`)
 for hot OLTP pools.
 
+`resetOnRelease: true` (Firebird 4+) runs `ALTER SESSION RESET` on every
+released connection, in the background, before the next borrower gets it: context
+variables, session GTT rows, role and session settings never leak between
+checkouts. It costs one round trip per release, and cached statements survive.
+A connection released with an open transaction is discarded. Firebird 3 has no
+such statement, so the pool refuses to connect there instead of silently skipping
+the reset. See the [pooling guide](docs/guide/pooling.md).
+
 For parallel work, `pool.map` runs a function over items across connections
 with bounded concurrency (results in input order):
 
@@ -579,6 +656,20 @@ const parts = await pool.map(idRanges, (conn, range) =>
 
 (A lazy `Blob` handle is bound to the connection+transaction that produced it,
 so parallelize by running the *query* per partition — not by sharing handles.)
+
+On Firebird 4+, `pool.mapSnapshot` does the same but every partition reads
+the **same database snapshot** (`isc_tpb_at_snapshot_number`): rows committed
+while the partitions run are invisible to all of them, so the parts add up.
+`pool.snapshot(async (snap) => …)` gives the same guarantee for any mix of
+`snap.use` / `snap.map` calls, and `tx.getSnapshotNumber()` +
+`startTransaction({ atSnapshotNumber })` share a snapshot by hand.
+
+```ts
+const parts = await pool.mapSnapshot(idRanges, (tx, range) =>
+  tx.query('select * from big where id between ? and ?', [range.lo, range.hi]),
+  { concurrency: 4 },
+);
+```
 
 ## Drizzle ORM adapter
 
@@ -602,7 +693,13 @@ const rows = await orm.select().from(users).where(eq(users.id, 1));
 Firebird is Postgres-shaped, so the adapter reuses Drizzle's pg-core query
 builder with a Firebird dialect (parameter binding, `FIRST/SKIP` pagination,
 `RETURNING`) and Firebird-correct date/time/blob column types. Nested
-`tx.transaction()` works via savepoints. 88 integration tests against FB 3/4/5/6.
+`tx.transaction()` works via savepoints. 119 integration tests against FB 3/4/5/6.
+
+**`WITH TIME ZONE` columns** (FB4+): `timestamp(name, { withTimezone: true })`
+and `time(name, { withTimezone: true })` declare `timestamp/time with time
+zone` and read as `Date` (the instant); add `mode: 'zoned'` to read and write
+`ZonedDate` (needs the connection option `timeZones: 'zoned'`). Introspection
+emits the option. See [Drizzle guide](docs/guide/drizzle.md).
 
 **Relational queries**: flat `db.query.users.findMany()`/`findFirst()`
 (columns/where/orderBy/limit/offset) work — they compile to plain selects.
@@ -786,11 +883,20 @@ canary test watches for the arrival of upstream JSON support.
 
 ## Authentication, encryption & compression
 
-`wireCrypt` is `'enabled'` by default (Arc4 negotiated; `'required'` /
-`'disabled'` available). ChaCha/ChaCha64 are negotiated on FB4+ via
-`wireCryptPlugin`. `wireCompression` (zlib) is off by default and requires
+`wireCrypt` is `'enabled'` by default (`'required'` / `'disabled'`
+available). `wireCompression` (zlib) is off by default and requires
 `WireCompression = true` on the server; when both are on, the wire is
 compressed then encrypted, matching fbclient.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `wireCrypt` | `'enabled'` | Encrypt when the server offers it; `'required'` fails otherwise, `'disabled'` never encrypts. |
+| `wireCryptPlugin` | `['Arc4', 'ChaCha64', 'ChaCha']` | Cipher preference matched against the list the server sends; one name falls back to Arc4, an array is exact (`['ChaCha64', 'ChaCha']` on FB4+). |
+| `authPlugins` | `['Srp256', 'Srp', 'Legacy_Auth']` | Ordered auth allow-list; `['Srp256', 'Srp']` excludes Legacy_Auth (enforced client-side, even when the server asks for it). |
+| `authPlugin` | — | Put one plugin first; alone, `'Legacy_Auth'` = Legacy_Auth only. |
+| `rememberAuthPlugin` | `true` | Offer the plugin the server accepted last time (per host:port + user) first; saves a round trip when the server declines the first one. |
+
+See the [security guide](docs/guide/security.md) for the negotiation details.
 
 For migrating from legacy setups (`AuthServer = Legacy_Auth`):
 
@@ -901,7 +1007,6 @@ apps/demo              live demo dashboard (feature explorer + benchmarks)
 plans/                 living design docs (architecture, performance, charsets, …)
 plans/research/        protocol notes extracted from node-firebird(2), jaybird,
                        rsfbclient and the Firebird core source
-diary/                 daily engineering log
 docker/                isolated FB 3/4/5/6 test matrix (compose project fast-firebird-test)
 scripts/               codegen + safe docker cleanup
 ```

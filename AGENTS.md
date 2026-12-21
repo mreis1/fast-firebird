@@ -626,6 +626,14 @@ The diary should be updated continuously with:
 
 The diary is not optional. Treat it as part of the engineering process.
 
+The diary lives in its own private git repository, cloned into `./diary`
+(ignored by this repository). Write it at the same path as always, and commit
+each update **inside `./diary`** (`git -C diary add -A && git -C diary commit`)
+alongside the related commit in this repository; push it when this
+repository's work is pushed. If `./diary` is missing, ask the maintainer for
+the clone URL rather than recreating the folder here. Never add diary files
+back to this repository.
+
 ## API Design Goals
 
 Design a clean public API that supports both simple and advanced use cases.

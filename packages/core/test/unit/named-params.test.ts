@@ -5,6 +5,7 @@ import {
   normalizeParams,
   rewriteNamedParams,
   FirebirdParamError,
+  type NamedParams,
 } from '../../src/api/named-params.js';
 
 describe('rewriteNamedParams', () => {
@@ -149,5 +150,25 @@ describe('normalizeParams', () => {
 
   it('throws when a named object is given but the SQL has no @markers', () => {
     expect(() => normalizeParams('select * from t where id = ?', { id: 1 })).toThrow(FirebirdParamError);
+  });
+
+  it('reads an empty object as "no parameters" when the SQL has no @markers', () => {
+    expect(normalizeParams('select 1 as x from rdb$database', {})).toEqual({
+      sql: 'select 1 as x from rdb$database',
+      params: [],
+    });
+  });
+
+  it('still throws for a non-empty object on SQL without @markers', () => {
+    expect(() => normalizeParams('select 1 as x from rdb$database', { a: 1 })).toThrow(FirebirdParamError);
+  });
+
+  it('ignores inherited keys when deciding an object is empty', () => {
+    const inherited = Object.create({ a: 1 }) as NamedParams;
+    expect(normalizeParams('select 1 as x from rdb$database', inherited).params).toEqual([]);
+  });
+
+  it('still reports missing names when an empty object meets @markers', () => {
+    expect(() => normalizeParams('select * from t where id = @id', {})).toThrow('@id');
   });
 });
