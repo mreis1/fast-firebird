@@ -17,7 +17,7 @@ Constraints from the maintainer, and how they are met:
 | Install size / import cost of core unchanged | core gains one subpath entry, `@fast-firebird/core/internal` (re-exports only). `index.cjs` is byte-identical; ESM `index.js` is split into shared chunks with the new entry. Import time measured unchanged within noise (40 alternating runs: median 20.98 ms before, 21.20 ms after, p25 19.95 / 19.61). New files in `dist`: `internal.{js,cjs,d.ts}` (~62 KB cjs). |
 | No wire-path regression | No core source file on the wire path changed: the seam is beside core, not inside it (see below). Micro-benchmark before/after on FB5 (500 small param queries + 87k-row fetch, median of 7, 4 interleaved runs) stays within machine noise: e.g. 1129/1061 µs vs 1097/1098 µs per small query, 388/392 ms vs 379/358 ms for the fetch. |
 | Pure-JS users see nothing new | They don't install or import `@fast-firebird/native`. In this monorepo, pnpm 10 does not run the binding's install script (only `esbuild` is in `onlyBuiltDependencies`), so contributors compile nothing; the native tests then skip. |
-| Same API for native users | `import { connect } from '@fast-firebird/native'` returns a `NativeAttachment` with core's method names, row shapes, `QueryResult`/`ColumnInfo`, options (`numerics`, `dates`, `int64As`, `timeZones`, charset family incl. `charsetNoneEncoding`/`transliterations`/`charsetOverrides`/`transcodeAdapter`, `lowercaseKeys`, `defaultTransaction`, `statementTimeoutMs`, `fetchSize`, `statementCacheSize`). 394 of core's own integration tests pass unchanged against it (below). |
+| Same API for native users | `import { connect } from '@fast-firebird/native'` returns a `NativeAttachment` with core's method names, row shapes, `QueryResult`/`ColumnInfo`, options (`numerics`, `dates`, `int64As`, `timeZones`, charset family incl. `charsetNoneEncoding`/`transliterations`/`charsetOverrides`/`transcodeAdapter`, `lowercaseKeys`, `defaultTransaction`, `statementTimeoutMs`, `fetchSize`, `statementCacheSize`, `blobs` incl. lazy handles). 398 of core's own integration tests pass unchanged against it (below). |
 
 ## Binding choice: `node-firebird-native-api`
 
@@ -106,7 +106,7 @@ Why a separate `connect` instead of a backend object passed to core's
 `connect({ backend })`: a backend option would make core's `connect` know about
 a second implementation (types, dispatch, docs), which is exactly what pure-JS
 users must not pay for; and the two attachments genuinely differ (no wire
-counters, no lazy blobs yet). A separate entry keeps core untouched and makes
+counters, no services API). A separate entry keeps core untouched and makes
 the choice explicit at the import line. Code that wants to switch at runtime
 can do `const { connect } = useNative ? await import('@fast-firebird/native') : await import('@fast-firebird/core')`.
 
@@ -127,7 +127,7 @@ platform default), `fetchMode`, `config` (raw `isc_dpb_config` lines).
 | statement cache | yes (LRU, simplified: no stale-handle re-prepare) |
 | queryStream (batch backpressure) | yes |
 | blobs: write from string/Buffer/stream, eager read (text decoded per charset) | yes |
-| blobs: lazy `Blob` handles, read-ahead, `prefetchBlobs` | **no** (throws a clear `FirebirdBlobError`) |
+| blobs: lazy `Blob` handles (`blobs: 'lazy' / 'lazy-binary' / 'lazy-text' / {default, eager, lazy}`), `head()`/resume, `stream()` with backpressure, `toFile`, `size`, `Blob.prefetch`/`prefetchBlobs`, `blobReadAhead` | yes — native `Blob` class (see "Lazy blobs" below); differences: prefetch is sequential (no cross-blob pipelining), FROM-alias qualifiers match the relation name, `maxInlineBlobSize` is fbclient's business |
 | numerics / int64As / dates / timeZones modes, FB4 types (DECFLOAT, INT128, WITH TIME ZONE) | yes |
 | charset NONE + win1252, transliterations, charsetOverrides, transcodeAdapter | yes |
 | executeScript (SET TERM, client commands) | yes (core's executor) |
@@ -139,6 +139,47 @@ platform default), `fetchMode`, `config` (raw `isc_dpb_config` lines).
 | SQL text in non-UTF-8 connection charsets | the binding accepts SQL only as a JS string sent as UTF-8: non-ASCII literals in SQL text under `charset: 'NONE'`/`WIN1252` are not transliterated as core does — bind them as parameters |
 | String/Buffer params | max 32765 bytes (VARCHAR in a message); core allows 65535 |
 | services API, `resetSession`, `roundTrips`, wire-level options (`srpSeed`, wire crypt plugin choice, inline blobs) | no |
+
+## Lazy blobs
+
+Core's `Blob` is wire-bound (op_open_blob2 / op_get_segment / deferred
+closes), so native has a sibling class, `packages/native/src/blob.ts`, with the
+same public surface. Core gained one type-only export, `BlobHandle` (the
+interface both classes implement); nothing on core's wire path changed.
+
+```
+  row cell (ISC_QUAD) ── RowShaper.lazyCol[i]? ──no──► materialize(): readBlob → string|Buffer
+                                 │yes
+                                 ▼
+  new Blob(id, subType, scope, textCodec)          scope = { io: tx.blobIo, tx, chunkSize, isAlive }
+     buffer()/text()/head()/size()/stream()               │
+            │ every call runs on the attachment op-lock   ▼
+            └─────────────► NativeBlobIo (per NativeTransaction)
+                              open  → IAttachment::openBlob   (handle tracked in tx.openBlobs)
+                              read  → IBlob::getSegment(blobReadChunkSize)
+                              close → IBlob::close (or release when the tx is gone)
+                              info  → IBlob::getInfo(isc_info_blob_total_length)
+  tx.commit()/rollback() ──► finished=true, release handles still open (head() cursors)
+```
+
+Lifetime: `isAlive()` is `!tx.finished && att.isAlive && att.generation`
+unchanged, checked before every client call and again inside the op-lock, so
+a handle used after commit, rollback, disconnect or reconnect throws
+`FirebirdBlobError` and never touches a released IBlob. A handle is closed
+exactly once: the transaction's open-handle set is the single owner (close
+removes it first; the transaction end releases whatever is left). `close()` is
+idempotent; destroying a stream closes its handle through the lock.
+
+Same rules as core: lazy modes throw on `db.query` and on `stmt.run` without a
+transaction; binding a lazy handle as a parameter throws with the
+`await blob.buffer()` guidance; `text()` decodes subtype-1 blobs with the
+column's codec (NONE + `charsetNoneEncoding`/`transcodeAdapter` included).
+
+Read-ahead (`blobReadAhead` in `queryStream`): `NativeBlobPrefetcher` mirrors
+core's contract (depth window, `maxBytes` budget, `take()` once, errors only on
+`take()`, unclaimed work dropped on close) with slices of up to 8 segments per
+lock. `Blob.prefetch` reads each transaction's handles back to back in one
+lock section — the client library has no cross-blob pipelining to exploit.
 
 ## Performance
 
@@ -177,6 +218,11 @@ A fair comparison needs native arm64 fbclient on the host or an amd64 host.
 
 - `packages/native/test/native.test.ts`: the native suite, per target
   (remote FB3/4/5/6 + embedded). 85 tests; FB4+ types skip on FB3.
+- `packages/native/test/lazy-blobs.test.ts`: lazy handles per target — small
+  and multi-segment (300 KB at `blobReadChunkSize: 4096`) binary and text,
+  modes, NONE + win1252 memo (€, smart quotes, dashes), stream backpressure,
+  `toFile`, early destroy, use after commit/rollback, guards, `prefetchBlobs`,
+  `blobReadAhead`. 11 tests × 5 targets.
 - `packages/native/vitest.compat.config.ts`: **core's own integration tests,
   unmodified**, against the native backend. Their `../../src/index.js` import
   is aliased to `test/compat/shim.ts`, which re-exports core and swaps in the
@@ -196,8 +242,21 @@ Results (2026-12-21):
 
 | Suite | Result |
 |---|---|
-| native suite | 84 passed, 1 skipped (FB4+ types on FB3) — remote fb3, fb4, fb5, fb6 + embedded |
-| core compat subset (14 files × fb3/4/5/6) | 394 passed, 15 skipped (Temporal: no `globalThis.Temporal` in Node 22), 15 failed — all known gaps: lazy text blob (4), emulated batch date strings (3), 65535 vs 32765 param limit message (4), `roundTrips` counter (4) |
+| native suite (2 files) | 139 passed, 1 skipped (FB4+ types on FB3) — remote fb3, fb4, fb5, fb6 + embedded |
+| core compat subset (14 files × fb3/4/5/6) | 398 passed, 15 skipped (Temporal: no `globalThis.Temporal` in Node 22), 11 failed — all known gaps: emulated batch date strings (3), 65535 vs 32765 param limit message (4), `roundTrips` counter (4). The 4 former "lazy text blob" failures pass since lazy handles landed. |
+| core's blob suites, run ad hoc (8 files: blob-modes, blob-head, lazy-blobs, prefetch-blobs, blob-readahead, blob-write-stream, procedure-blobs, blob-pipeline; not in the compat list) | 300 passed, 92 failed of 392. Every failure asserts wire internals (`roundTrips`, `wire.deferredResponses`, the wire writer) except two: FROM-alias qualifiers in `blob-modes` (4, documented difference) and `blob-readahead`'s connection-level test (4: after its `roundTrips` assertion fails, the native `disconnect()` rethrows fbclient's "cannot disconnect database with open transactions" and leaves the client attachment open, while core swallows the detach error and closes the socket — a pre-existing native difference, filed below as open question 8). blob-write-stream and procedure-blobs pass entirely. |
+
+**Pre-existing crash (not caused by lazy blobs):** running those blob suites
+together with the compat subset makes the test worker die with SIGSEGV in
+roughly 1 of 3 runs (exit 139 with `--pool threads`, "Channel closed" with
+forks). It reproduces on the commit before lazy blobs (9c1a588, eager only:
+2 of 5 runs of the 14 compat files + blob-modes, blob-write-stream,
+procedure-blobs) and with lazy handles forced off, so it lives in the binding
+or fbclient, not in `blob.ts`. Not reproduced with the 14-file compat subset
+alone (8 clean runs, before and after) nor with the native suite (5 clean
+runs). gdb cannot trace inside the emulated x86 container; next step is a
+native arm64/amd64 host with a debugger or `segfault-handler`. This is why
+the blob suites are not in `vitest.compat.config.ts` yet.
 
 ## Open questions (for the maintainer)
 
@@ -211,9 +270,14 @@ Results (2026-12-21):
 4. **Pool**: generalize core's `Pool` over a small structural `PoolableConnection`
    interface + injected `connect` (touches core's pool, not the wire path), or
    ship a minimal pool in native?
-5. **Lazy blobs**: worth implementing a native `Blob` handle (core's `Blob` is
-   wire-bound), or keep native eager-only?
+5. ~~**Lazy blobs**~~: decided — implemented as a native `Blob` class with
+   core's surface and semantics (see "Lazy blobs"). Remaining: the
+   pre-existing worker crash above.
 6. `@fast-firebird/core/internal` is a no-semver subpath. Keep it versioned in
    lockstep with native, or graduate a few helpers to public API?
 7. Drizzle over native: the drizzle session takes core's `Attachment`; a
    structural type would let it accept `NativeAttachment` too.
+8. `disconnect()` with an open transaction: core swallows the detach error and
+   closes the socket (the server rolls back); native rethrows and marks the
+   attachment gone while the client attachment stays open. Align with core
+   (roll back open transactions, then detach) before publishing.
