@@ -93,6 +93,22 @@ describe.each(FB_SERVERS)('named parameters on Firebird $version', ({ port, vers
     }
   });
 
+  it('reads an empty params object as "no parameters" on SQL without @markers', async () => {
+    const one = await db.queryOne('select 1 as x from rdb$database', {});
+    expect(one).toEqual({ X: 1 });
+    const count = await db.queryOne(`select count(*) as n from ${table}`, {});
+    expect(Number(count!.N)).toBeGreaterThan(0);
+    await expect(db.query('select 1 as x from rdb$database', { a: 1 })).rejects.toBeInstanceOf(FirebirdParamError);
+
+    const stmt = await db.prepare(`select count(*) as n from ${table}`);
+    try {
+      expect(await stmt.query({})).toHaveLength(1);
+      await expect(stmt.query({ a: 1 })).rejects.toBeInstanceOf(FirebirdParamError);
+    } finally {
+      await stmt.close();
+    }
+  });
+
   it('binds named params inside an explicit transaction', async () => {
     await db.transaction(async (tx) => {
       await tx.execute(`update ${table} set name = @name where id = @id`, { name: 'Ann2', id: 1 });

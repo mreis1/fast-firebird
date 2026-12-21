@@ -77,6 +77,9 @@ even inside an `EXECUTE BLOCK` body.
 Markers inside string literals, quoted identifiers, `q'{…}'` literals and
 comments are left untouched. Positional `?` + array params keep working
 unchanged; mixing a named object with `?`-only SQL throws a `FirebirdParamError`.
+An **empty** object (`{}`) is the exception: it means "no parameters", so code
+that builds its params object conditionally (an optional search filter, say)
+can pass it to SQL that ended up with no markers.
 
 ## Column metadata & array rows
 

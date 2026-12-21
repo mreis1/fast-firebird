@@ -595,7 +595,9 @@ Release note draft for the next release (behavior change, must carry a warning):
 > **Fixes:** a late cancel could desync the response stream ("invalid
 > transaction handle" on a later query); an invalid transaction option left a
 > half-written packet that hung the next operation; Drizzle multi-row
-> inserts into WITH TIME ZONE columns shifted the instant.
+> inserts into WITH TIME ZONE columns shifted the instant; an empty params
+> object (`{}`) on SQL without `@name` markers threw `FirebirdParamError`
+> instead of running with no parameters (a non-empty object still throws).
 
 Release note: v0.2.0 was tagged before the package.json bump, so its publish
 run found "no new packages" and succeeded without publishing. npm is at 0.1.0.

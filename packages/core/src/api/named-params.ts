@@ -130,6 +130,12 @@ export function bindNamedParams(names: string[], params: NamedParams): ParamValu
   return out;
 }
 
+/** True for a named-params object with no own keys (`{}`), read as "no parameters". */
+export function isEmptyParamsObject(params: NamedParams): boolean {
+  for (const k in params) if (Object.prototype.hasOwnProperty.call(params, k)) return false;
+  return true;
+}
+
 /**
  * Normalize a (sql, params) pair for execution: when `params` is a named
  * object, rewrite `@name` → `?` and reorder the values; when it's a
@@ -140,6 +146,9 @@ export function normalizeParams(sql: string, params: QueryParams | undefined): {
   if (!isNamedParams(params)) return { sql, params: params ?? [] };
   const { sql: rewritten, names, hasNamed } = rewriteNamedParams(sql);
   if (!hasNamed) {
+    // `{}` means "no parameters": callers that build a params object
+    // conditionally (filters, search terms) end up with an empty one.
+    if (isEmptyParamsObject(params)) return { sql, params: [] };
     throw new FirebirdParamError(
       'a named-parameter object was passed but the SQL has no @name markers — use a positional array for `?` parameters, or add @name markers',
     );

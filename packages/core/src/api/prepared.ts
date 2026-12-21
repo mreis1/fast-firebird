@@ -4,7 +4,7 @@ import { cancellable, executePrepared, type QueryOptions, type QueryResult, type
 import { blobsMayProduceLazy } from './options.js';
 import { FirebirdBlobError } from './errors.js';
 import { throwIfAborted } from './cancel.js';
-import { bindNamedParams, isNamedParams, FirebirdParamError, type QueryParams } from './named-params.js';
+import { bindNamedParams, isEmptyParamsObject, isNamedParams, FirebirdParamError, type QueryParams } from './named-params.js';
 import { executeBatchPrepared, type BatchOptions, type BatchResult, type BatchRows } from './batch.js';
 import type { SqlVarDesc } from '../protocol/info.js';
 import type { ParamValue } from '../protocol/msgcodec.js';
@@ -33,11 +33,13 @@ export class PreparedStatement {
 
   /**
    * Reorder a named-params object to positional, or pass an array through.
-   * Throws if a named object is given for a statement with no `@name` markers.
+   * Throws if a non-empty named object is given for a statement with no
+   * `@name` markers; `{}` is read as "no parameters".
    */
   private bind(params: QueryParams): ParamValue[] {
     if (!isNamedParams(params)) return params;
     if (this.paramNames.length === 0) {
+      if (isEmptyParamsObject(params)) return [];
       throw new FirebirdParamError(
         'a named-parameter object was passed but the prepared SQL has no @name markers — prepare with @name markers or pass a positional array',
       );
