@@ -55,3 +55,12 @@ export {
 } from './types/date-modes.js';
 export { ISC_CANCELLED, STATEMENT_TIMEOUT_CODES } from './api/errors.js';
 export { executeScript } from './script/execute.js';
+export {
+  describeColumn,
+  columnTypeName,
+  renderSqlType,
+  catalogRelations,
+  catalogSql,
+  applyCatalog,
+  type ColumnDescribe,
+} from './api/column-info.js';

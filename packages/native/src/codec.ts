@@ -39,6 +39,8 @@ import {
   temporalZoned,
   tzIdToZone,
   zoneToTzId,
+  columnTypeName,
+  describeColumn,
   type TextCodec,
 } from '@fast-firebird/core/internal';
 import type * as Fb from 'node-firebird-native-api';
@@ -114,39 +116,39 @@ export const isTextType = (t: number): boolean => t === T.TEXT || t === T.VARYIN
 export const isZonedType = (t: number): boolean =>
   t === T.TIMESTAMP_TZ || t === T.TIMESTAMP_TZ_EX || t === T.TIME_TZ || t === T.TIME_TZ_EX;
 
-const TYPE_NAMES: Record<number, string> = {
-  [T.TEXT]: 'CHAR',
-  [T.VARYING]: 'VARCHAR',
-  [T.SHORT]: 'SMALLINT',
-  [T.LONG]: 'INTEGER',
-  [T.FLOAT]: 'FLOAT',
-  [T.DOUBLE]: 'DOUBLE PRECISION',
-  [T.D_FLOAT]: 'DOUBLE PRECISION',
-  [T.TIMESTAMP]: 'TIMESTAMP',
-  [T.BLOB]: 'BLOB',
-  [T.ARRAY]: 'ARRAY',
-  [T.QUAD]: 'QUAD',
-  [T.TIME]: 'TIME',
-  [T.DATE]: 'DATE',
-  [T.INT64]: 'BIGINT',
-  [T.INT128]: 'INT128',
-  [T.TIMESTAMP_TZ]: 'TIMESTAMP WITH TIME ZONE',
-  [T.TIMESTAMP_TZ_EX]: 'TIMESTAMP WITH TIME ZONE',
-  [T.TIME_TZ]: 'TIME WITH TIME ZONE',
-  [T.TIME_TZ_EX]: 'TIME WITH TIME ZONE',
-  [T.DEC16]: 'DECFLOAT(16)',
-  [T.DEC34]: 'DECFLOAT(34)',
-  [T.BOOLEAN]: 'BOOLEAN',
-  [T.NULL]: 'NULL',
-};
-
 /** Same friendly names as core's `ColumnInfo.type`. */
 export function sqlTypeName(c: NativeColumn): string {
-  if (c.scale < 0 && (c.type === T.SHORT || c.type === T.LONG || c.type === T.INT64 || c.type === T.INT128)) {
-    return c.subType === 2 ? 'DECIMAL' : 'NUMERIC';
+  return columnTypeName(c);
+}
+
+/**
+ * Describe-derived `ColumnInfo` fields (core's derivation), built once per
+ * statement: keyed by the statement's outputs array.
+ */
+const describedColumns = new WeakMap<NativeColumn[], Omit<ColumnInfo, 'name'>[]>();
+
+export function columnMetas(cols: NativeColumn[]): Omit<ColumnInfo, 'name'>[] {
+  let metas = describedColumns.get(cols);
+  if (!metas) {
+    // The OO API reports the charset directly (getCharSet), for text and
+    // text blobs alike; it has no FROM-alias getter (relationAlias stays unset).
+    metas = cols.map((c) =>
+      describeColumn({
+        type: c.type,
+        nullable: c.nullable,
+        subType: c.subType,
+        scale: c.scale,
+        length: c.length,
+        charsetId: c.charset,
+        field: c.field,
+        relation: c.relation,
+        owner: c.owner,
+        alias: c.alias,
+      }),
+    );
+    describedColumns.set(cols, metas);
   }
-  if (c.type === T.BLOB && c.subType === 1) return 'BLOB SUB_TYPE TEXT';
-  return TYPE_NAMES[c.type] ?? `SQL_TYPE_${c.type}`;
+  return metas;
 }
 
 /** A blob id read from a row (native ISC_QUAD bytes), materialized after the fetch. */
@@ -585,9 +587,10 @@ export class RowShaper {
     this.hasKeptEagerBlobs = keptEager;
     this.hasKeptLazyBlobs = keptLazy;
     this.columns = [];
-    cols.forEach((c, i) => {
+    const metas = columnMetas(cols);
+    cols.forEach((_c, i) => {
       const name = this.keys[i];
-      if (name != null) this.columns.push({ name, field: c.field, relation: c.relation, type: sqlTypeName(c), nullable: c.nullable });
+      if (name != null) this.columns.push({ name, ...metas[i]! });
     });
   }
 

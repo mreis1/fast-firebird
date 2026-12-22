@@ -39,7 +39,7 @@ export {
   type NBackupOptions,
   type NRestoreOptions,
 } from './services/service.js';
-export type { QueryResult, Row, QueryOptions, ColumnInfo } from './api/session.js';
+export type { QueryResult, Row, QueryOptions, ColumnInfo, ColumnMetadataMode } from './api/session.js';
 export { Blob, prefetchBlobs, type BlobHandle } from './api/blob.js';
 export {
   DIAGNOSTICS_CHANNELS,

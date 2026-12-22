@@ -9,6 +9,7 @@ import {
   ZonedDate,
   type Attachment as CoreAttachment,
   type BlobsOption,
+  type ColumnInfo,
   type ConnectInput,
   type ExecuteScriptOptions,
   type ParamValue,
@@ -22,6 +23,9 @@ import {
 import {
   NUMERICS_MODES,
   ParamBuffer,
+  applyCatalog,
+  catalogRelations,
+  catalogSql,
   blobsMayProduceLazy,
   bindNamedParams,
   buildTpb,
@@ -795,8 +799,27 @@ export class NativeAttachment {
       scope?.dispose();
     }
     await this.materialize(tra, ns, rows, shaper);
+    if (q.columnMetadata === 'catalog') await this.enrichFromCatalog(tx, shaper.columns);
     const wrap = this.blobWrap(ns, shaper, this.blobScope(tx, shaper));
     return { rows: rows.map((r) => shaper.shape(r, wrap)), rowsAffected, columns: shaper.columns };
+  }
+
+  /**
+   * `columnMetadata: 'catalog'`: core's catalog query, run in the caller's
+   * transaction through the statement cache (the op-lock is already held).
+   */
+  private async enrichFromCatalog(tx: NativeTransaction, columns: ColumnInfo[]): Promise<void> {
+    const relations = catalogRelations(columns);
+    if (relations.length === 0) return;
+    const ns = await this.acquireStatement(tx.nativeHandle, catalogSql(relations.length));
+    let ok = false;
+    try {
+      const res = await this.executeStatement(tx, ns, relations, { rowMode: 'array' });
+      ok = true;
+      applyCatalog(columns, res.rows as unknown as unknown[][]);
+    } finally {
+      this.releaseStatement(ns, ok);
+    }
   }
 
   /** @internal Run one SQL statement through the statement cache. */
