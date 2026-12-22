@@ -7,6 +7,7 @@ export default defineConfig({
     hookTimeout: 120_000,
     fileParallelism: false,
     pool: 'forks',
-    poolOptions: { forks: { singleFork: true } },
+    // --expose-gc: test/gc-safety.test.ts forces collections (binding use-after-free guards).
+    poolOptions: { forks: { singleFork: true, execArgv: ['--expose-gc'] } },
   },
 });

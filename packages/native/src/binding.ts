@@ -64,11 +64,54 @@ export function candidateLibraries(explicit?: string): string[] {
   return out;
 }
 
-const clients = new Map<string, NativeClient>();
+/**
+ * Loaded clients, per library path — kept on `globalThis`, for the life of
+ * the process, never per module instance.
+ *
+ * node-firebird-native-api 3.3.0 records every `getMaster()` result in a
+ * static map inside the addon and formats EVERY error of an `*Async` call
+ * (on the worker thread) through the first entry of that map, a raw pointer
+ * to the Master's JS wrapper. Nothing but `disposeMaster()` removes an
+ * entry, so once a Master object is garbage collected the next error can
+ * read freed memory and crash the process (SIGSEGV). That happens whenever
+ * this module is evaluated more than once in a process — test runners that
+ * isolate modules per file (vitest, jest), hot reload, two bundled copies —
+ * and the earlier instance's Master becomes unreachable. A process-wide
+ * registry means one Master per library, referenced forever.
+ * Repro and write-up: scripts/repro-gc-uaf.cjs, plans/native.md.
+ */
+const REGISTRY = Symbol.for('@fast-firebird/native.clients');
+/** Binding module → (library path → client). Strong on purpose: entries are never dropped. */
+type ClientRegistry = Map<FbApi, Map<string, NativeClient>>;
+const registryHost = globalThis as Record<symbol, ClientRegistry | undefined>;
+const registry: ClientRegistry = (registryHost[REGISTRY] ??= new Map());
+
+function clientsOf(api: FbApi): Map<string, NativeClient> {
+  let m = registry.get(api);
+  if (!m) registry.set(api, (m = new Map()));
+  return m;
+}
+
+/**
+ * Keep JS wrappers of native objects reachable until `promise` settles.
+ *
+ * The binding's `*Async` methods capture raw pointers to the receiver's and
+ * the interface arguments' wrappers for the worker thread without holding a
+ * reference on them: if the wrapper is collected while the call is queued
+ * or running, the worker reads freed memory. Wrap any native async call whose
+ * receiver or arguments might not otherwise be referenced across the await
+ * (e.g. a ResultSet whose last use is its own `closeAsync`).
+ */
+export function keepAlive<T>(promise: Promise<T>, ...refs: unknown[]): Promise<T> {
+  return promise.finally(() => {
+    void refs; // the reaction closure holds `refs` until the promise settles
+  });
+}
 
 /** Load (once per library path) the Firebird client library. */
 export function getClient(explicit?: string): NativeClient {
   const api = loadApi();
+  const clients = clientsOf(api);
   const errors: string[] = [];
   for (const library of candidateLibraries(explicit)) {
     const hit = clients.get(library);

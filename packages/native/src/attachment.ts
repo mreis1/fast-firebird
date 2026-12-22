@@ -45,7 +45,7 @@ import {
   type TextCodec,
 } from '@fast-firebird/core/internal';
 import type * as Fb from 'node-firebird-native-api';
-import { getClient, type NativeClient } from './binding.js';
+import { getClient, keepAlive, type NativeClient } from './binding.js';
 import { Blob, NativeBlobPrefetcher, type NativeBlobIo, type NativeBlobScope } from './blob.js';
 import {
   BlobIdParam,
@@ -343,8 +343,7 @@ export class NativeAttachment {
   cancelRunning(): void {
     if (this.gone) return;
     const st = this.client.master.getStatusSync()!;
-    this.handle
-      .cancelOperationAsync(st, FB_CANCEL_RAISE)
+    keepAlive(this.handle.cancelOperationAsync(st, FB_CANCEL_RAISE), this.handle, st)
       .catch(() => undefined)
       .finally(() => st.disposeSync());
   }
@@ -781,7 +780,8 @@ export class NativeAttachment {
             if (b.eof) break;
           }
         } finally {
-          await rs.closeAsync(this.status).catch(() => undefined);
+          // `rs` has no use after this await: pin it (see keepAlive).
+          await keepAlive(rs.closeAsync(this.status), rs).catch(() => undefined);
         }
       } else {
         const out = ns.outputs.length ? Buffer.alloc(ns.outLength) : undefined;
@@ -996,7 +996,7 @@ export class NativeEventListener extends EventEmitter {
   async close(): Promise<void> {
     const cb = this.cb;
     this.cb = null;
-    if (cb) await cb.api.cancelEvent(cb.handle);
+    if (cb) await keepAlive(cb.api.cancelEvent(cb.handle), cb.handle);
   }
 }
 
