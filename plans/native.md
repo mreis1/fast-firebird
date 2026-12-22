@@ -252,12 +252,15 @@ A fair comparison needs native arm64 fbclient on the host or an amd64 host.
 ## Test strategy
 
 - `packages/native/test/native.test.ts`: the native suite, per target
-  (remote FB3/4/5/6 + embedded). 85 tests; FB4+ types skip on FB3.
+  (remote FB3/4/5/6 + embedded). 90 tests; FB4+ types skip on FB3.
 - `packages/native/test/lazy-blobs.test.ts`: lazy handles per target — small
   and multi-segment (300 KB at `blobReadChunkSize: 4096`) binary and text,
   modes, NONE + win1252 memo (€, smart quotes, dashes), stream backpressure,
   `toFile`, early destroy, use after commit/rollback, guards, `prefetchBlobs`,
   `blobReadAhead`. 11 tests × 5 targets.
+- `packages/native/test/gc-safety.test.ts`: guards for the binding's GC
+  use-after-free bugs (one Master per process across module re-evaluation,
+  `keepAlive`); the native configs run with `--expose-gc`.
 - `packages/native/vitest.compat.config.ts`: **core's own integration tests,
   unmodified**, against the native backend. Their `../../src/index.js` import
   is aliased to `test/compat/shim.ts`, which re-exports core and swaps in the
@@ -277,22 +280,131 @@ Results (2026-12-21):
 
 | Suite | Result |
 |---|---|
-| native suite (2 files) | 139 passed, 1 skipped (FB4+ types on FB3) — remote fb3, fb4, fb5, fb6 + embedded |
+| native suite (native + lazy-blobs + gc-safety) | 148 passed, 1 skipped (FB4+ types on FB3) — remote fb3, fb4, fb5, fb6 + embedded (2026-12-22: +5 open-transaction disconnect, +4 gc-safety) |
 | native pool suite (`test/pool.test.ts`) | 54 passed, 1 skipped (server-side kill test, remote only) — 11 tests × remote fb3, fb4, fb5, fb6 + embedded |
 | core compat subset (14 files × fb3/4/5/6) | 398 passed, 15 skipped (Temporal: no `globalThis.Temporal` in Node 22), 11 failed — all known gaps: emulated batch date strings (3), 65535 vs 32765 param limit message (4), `roundTrips` counter (4). The 4 former "lazy text blob" failures pass since lazy handles landed. |
 | core's blob suites, run ad hoc (8 files: blob-modes, blob-head, lazy-blobs, prefetch-blobs, blob-readahead, blob-write-stream, procedure-blobs, blob-pipeline; not in the compat list) | 300 passed, 92 failed of 392. Every failure asserts wire internals (`roundTrips`, `wire.deferredResponses`, the wire writer) except two: FROM-alias qualifiers in `blob-modes` (4, documented difference) and `blob-readahead`'s connection-level test (4: after its `roundTrips` assertion fails, the native `disconnect()` rethrows fbclient's "cannot disconnect database with open transactions" and leaves the client attachment open, while core swallows the detach error and closes the socket — a pre-existing native difference, filed below as open question 8). blob-write-stream and procedure-blobs pass entirely. |
 
-**Pre-existing crash (not caused by lazy blobs):** running those blob suites
-together with the compat subset makes the test worker die with SIGSEGV in
-roughly 1 of 3 runs (exit 139 with `--pool threads`, "Channel closed" with
-forks). It reproduces on the commit before lazy blobs (9c1a588, eager only:
-2 of 5 runs of the 14 compat files + blob-modes, blob-write-stream,
-procedure-blobs) and with lazy handles forced off, so it lives in the binding
-or fbclient, not in `blob.ts`. Not reproduced with the 14-file compat subset
-alone (8 clean runs, before and after) nor with the native suite (5 clean
-runs). gdb cannot trace inside the emulated x86 container; next step is a
-native arm64/amd64 host with a debugger or `segfault-handler`. This is why
-the blob suites are not in `vitest.compat.config.ts` yet.
+## GC-related crashes in the binding (found and mitigated 2026-12-22)
+
+The intermittent worker death of the compat runs ("Error: Channel closed /
+ERR_IPC_CHANNEL_CLOSED" from tinypool with forks, SIGSEGV / exit 139 with
+`--pool threads`) was **two use-after-free bugs in node-firebird-native-api
+3.3.0**, both triggered by the garbage collector, not by fbclient and not by
+our blob/pool code. It was never specific to the blob suites: the 14-file
+compat set alone crashed on every commit since the prototype.
+
+Crash counts, `NATIVE_TESTS=compat bash packages/native/scripts/test-docker.sh`
+(amd64 image, emulated on an arm64 host), before the fix:
+
+| Commit | Crashed runs |
+|---|---|
+| 9c1a588 (prototype, eager blobs) | 3 / 10 |
+| f92dced (unified Pool) | 6 / 10 |
+| 2b24094 (lazy blobs) | 5 / 10 |
+| c0650f7 (tests/docs) | 3 / 11 |
+| with the mitigation (3278d94 + 0256031) | **0 / 12** (every run 398 passed / 11 known failures / 15 skipped) |
+| compat + blob-modes, blob-write-stream, procedure-blobs: c0650f7 → mitigated | 1 / 6 → **0 / 6** |
+
+Native arm64 image with gdb (`--pool threads` so the crash stays in the
+gdb-run process; `firebirdsql/firebird:5` is multi-arch, so
+`docker build --platform linux/arm64` of `docker/native-test/Dockerfile` works
+once libtommath is copied from `/usr/lib/aarch64-linux-gnu` and gdb is added;
+built locally as `fast-firebird-native-test:fb5-arm64-gdb`, same suite): 4 / 4 runs crashed
+before, 0 / 6 after (the threads pool adds 7 time-zone failures: worker
+threads share one `TZ`; unrelated). Every crash backtrace:
+
+```
+Thread "libuv-worker" received signal SIGSEGV
+#0 formatStatus[abi:cxx11](Firebird::IStatus*)        addon.node
+#1 PromiseWorker<Firebird::IStatement*>::Execute()     addon.node   (a failing prepareAsync)
+#2 Napi::AsyncWorker::OnAsyncWorkExecute               addon.node
+   ldr x0, [x1, #8]    ; first masterHandles node -> Master* (ObjectWrap)
+   ldr x0, [x0, #32]   ; Master->interface  = 0x60 (freed, reused memory)
+=> ldr x1, [x0, #8]    ; IMaster vtable      -> fault
+```
+
+**Bug 1 — stale `Master*` in `formatStatus` (the compat crash).** The addon
+keeps every `getMaster()` result in a static `unordered_map<Master*, Handle>`
+and formats the error of EVERY failing `*Async` call, on the worker thread,
+through `masterHandles.begin()->first->interface`. Entries are removed only by
+`disposeMaster()`; a Master whose JS object is garbage collected stays in the
+map as a dangling pointer. Vitest evaluates our modules once per test file, so
+each file loaded its own Master (`binding.ts` kept its client cache per module
+instance) and the previous file's Master became garbage. After a GC, the
+first SQL error of a later file (savepoints, streaming: "propagates SQL
+errors") read the freed wrapper and died. Production code with one module
+instance is exposed whenever the module is evaluated more than once: test
+runners with per-file isolation, hot reload, two bundled copies.
+*Mitigation (ours):* the loaded clients live in a process-wide registry on
+`globalThis[Symbol.for('@fast-firebird/native.clients')]`, keyed by binding
+module and library path and never dropped — one Master per library per
+process, referenced forever. Guard: `test/gc-safety.test.ts` (the Master is
+the same object across `vi.resetModules()`).
+
+**Bug 2 — `*Async` methods do not keep their wrappers alive.** Each generated
+`xxxStart()` captures raw `ObjectWrap*` pointers of `this` and of the
+interface arguments (Status, Transaction, MessageMetadata, …) in the lambda
+that later runs on the libuv pool, with no JS reference on them (only typed
+array buffers get a `Napi::Reference`). If the JS wrapper becomes unreachable
+while the call is queued or running, `ObjectWrap` deletes it and the worker
+reads `obj->interface` from freed memory. In our code the exposed site was
+`executeStatement`'s `await rs.closeAsync(status)` (no use of `rs` after the
+await, so V8 does not keep it in the suspended frame); `NativeEventListener
+.close()` (`cancelEvent(cb.handle)`) and `cancelRunning()` had the same shape.
+*Mitigation (ours):* `keepAlive(promise, ...refs)` in `binding.ts` holds the
+refs in the promise's reaction closure until it settles; used at those three
+sites. Other call sites pass closures to `call()`/read the object after the
+await, which keeps it in the suspended frame. Rule for new code: a native
+`*Async` call whose receiver/arguments are not used after the await goes
+through `keepAlive`.
+
+**Deterministic repro, no fast-firebird code:** `packages/native/scripts/repro-gc-uaf.cjs`
+(header has the `docker run` line). Default mode: one pool thread kept busy by
+a slow `execute block` on a second attachment, `rs.closeAsync()` queued with
+the last `rs` reference dropped, `gc()` → the ResultSet wrapper is finalized
+before the close runs → SIGSEGV in `ResultSet::closeStart` lambda (exit 139,
+every run; `--keep` → exit 0). `--mode=master`: eight `getMaster()`, keep the
+oldest, `gc()`, make an attach fail → SIGSEGV in `formatStatus` (every run).
+
+Draft upstream issue (asfernandes/node-firebird-drivers — **not filed**):
+
+> **node-firebird-native-api: use-after-free when wrappers are garbage
+> collected (formatStatus / async methods)**
+>
+> Version 3.3.0, Node 22, Linux x64 and arm64, Firebird 5 client.
+>
+> 1. `formatStatus()` (fb-native.cpp) formats errors through
+>    `masterHandles.begin()->first->interface`. `masterHandles` stores the
+>    `Master*` ObjectWrap pointer and is only cleaned by `disposeMaster()`;
+>    if a Master JS object is collected, the next failing `*Async` call
+>    dereferences freed memory on the worker thread (SIGSEGV). Happens as soon
+>    as `getMaster()` is called more than once in a process and one result is
+>    dropped (module re-evaluation in test runners, hot reload). Suggested
+>    fix: store the `IMaster*`/`IUtil*` (or the library handle) instead of the
+>    wrapper pointer, remove the entry in the Master finalizer, or format with
+>    the util of the client that produced the status.
+> 2. Generated `xxxStart()` functions capture `ObjectWrap*` pointers of `this`
+>    and interface arguments for the worker without holding a reference.
+>    `const p = (() => rs.closeAsync(status))(); gc();` can finalize `rs`
+>    before the worker runs → SIGSEGV in the `closeStart` lambda. Suggested
+>    fix: capture `interface` pointers (not wrappers) on the main thread, and
+>    keep `Napi::Reference`s to `this`/arguments in the PromiseWorker until
+>    `OnOK`, as is already done for typed arrays.
+>
+> Repro script attached (repro-gc-uaf.cjs): single pool thread, a slow
+> statement to keep it busy, `--expose-gc`; exits 139 every run.
+
+Unrelated to the crash, but found on the way and fixed: `disconnect()` with an
+open transaction (open question 8). fbclient refuses to detach then, so the
+native attachment stayed open while marked closed. `disconnect()` now rolls
+back the transactions still open on the attachment, frees statements and
+detaches, and — like core — does not report a failing detach. `reconnect()`
+and `dropDatabase()` roll back open transactions first too. Test in
+`native.test.ts`.
+
+The blob suites can now be considered for `vitest.compat.config.ts` (their
+failures are wire-internal assertions, see the table above).
 
 ## Open questions (for the maintainer)
 
@@ -308,13 +420,14 @@ the blob suites are not in `vitest.compat.config.ts` yet.
    it (see "Pool" above). Follow-up: a native `resetSession()` (needs a cheap
    server-version check for the FB3 refusal) would enable `resetOnRelease`.
 5. ~~**Lazy blobs**~~: decided — implemented as a native `Blob` class with
-   core's surface and semantics (see "Lazy blobs"). Remaining: the
-   pre-existing worker crash above.
+   core's surface and semantics (see "Lazy blobs"). The worker crash once
+   attributed to it was the binding's GC bugs ("GC-related crashes").
 6. `@fast-firebird/core/internal` is a no-semver subpath. Keep it versioned in
    lockstep with native, or graduate a few helpers to public API?
 7. Drizzle over native: the drizzle session takes core's `Attachment`; a
    structural type would let it accept `NativeAttachment` too.
-8. `disconnect()` with an open transaction: core swallows the detach error and
-   closes the socket (the server rolls back); native rethrows and marks the
-   attachment gone while the client attachment stays open. Align with core
-   (roll back open transactions, then detach) before publishing.
+8. ~~`disconnect()` with an open transaction~~ — closed 2026-12-22: native
+   rolls back open transactions, then detaches, and swallows a failing detach
+   like core.
+9. Report the two binding use-after-free bugs upstream (draft in "GC-related
+   crashes")? Our mitigations hold either way.
