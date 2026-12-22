@@ -121,6 +121,7 @@ platform default), `fetchMode`, `config` (raw `isc_dpb_config` lines).
 |---|---|
 | connect / createDatabase / dropDatabase, remote (`inet://`) and embedded | yes (FB3/4/5/6 servers with the FB5 client; embedded with FB5 libEngine13) |
 | query / queryOne / run / execute, object and array rows, `only`/`exclude`, `columns` | yes |
+| full `ColumnInfo` (sqlType, length, scale, charset, charLength, …) and `columnMetadata: 'catalog'` | yes — core's derivation fed from IMessageMetadata; `relationAlias` is never set (the OO API has no FROM-alias getter) |
 | named parameters (incl. `{}` = no params) | yes (core's code) |
 | transactions, `defaultTransaction`, savepoints (`tx.transaction`), commit/rollback retaining | yes |
 | prepared statements (reused across transactions) | yes |
