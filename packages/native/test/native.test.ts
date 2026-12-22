@@ -258,6 +258,22 @@ describe.skipIf(SKIP).each(targets)('native backend: $label', (t) => {
     }
   });
 
+  it('disconnect() with an open transaction rolls it back and detaches, like core', async () => {
+    await db.execute('create table t_open_tx (id integer)');
+    const other = await t.connectSame(dbPath);
+    const tx = await other.startTransaction();
+    await tx.execute('insert into t_open_tx values (1)');
+    await expect(other.disconnect()).resolves.toBeUndefined();
+    expect(tx.isFinished).toBe(true);
+    expect(other.isAlive).toBe(false);
+    expect(Number((await db.queryOne<{ C: number }>('select count(*) as c from t_open_tx'))!.C)).toBe(0);
+    // The client attachment is really gone (fbclient refuses to detach with open transactions).
+    const left = await db.queryOne<{ N: number }>(
+      'select count(*) as n from mon$attachments where mon$attachment_id <> current_connection and mon$system_flag = 0',
+    );
+    expect(Number(left!.N)).toBe(0);
+  });
+
   it('receives POST_EVENT notifications', async () => {
     const ev = await db.events(['native_evt']);
     const got = new Promise<number>((resolve) => ev.on('native_evt', (count: number) => resolve(count)));
