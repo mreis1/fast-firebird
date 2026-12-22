@@ -49,7 +49,7 @@ import {
   type TextCodec,
 } from '@fast-firebird/core/internal';
 import type * as Fb from 'node-firebird-native-api';
-import { getClient, type NativeClient } from './binding.js';
+import { getClient, keepAlive, type NativeClient } from './binding.js';
 import { Blob, NativeBlobPrefetcher, type NativeBlobIo, type NativeBlobScope } from './blob.js';
 import {
   BlobIdParam,
@@ -273,6 +273,8 @@ export class NativeAttachment {
   private gone = false;
   private opChain: Promise<unknown> = Promise.resolve();
   private readonly cache = new Map<string, NStatement>();
+  /** Transactions started here and not yet committed/rolled back (rolled back by disconnect). */
+  private readonly openTx = new Set<NativeTransaction>();
   private readonly connCharsetId: number;
   /** Status for serialized ops; cancel uses its own. */
   private readonly status: Fb.Status;
@@ -347,8 +349,7 @@ export class NativeAttachment {
   cancelRunning(): void {
     if (this.gone) return;
     const st = this.client.master.getStatusSync()!;
-    this.handle
-      .cancelOperationAsync(st, FB_CANCEL_RAISE)
+    keepAlive(this.handle.cancelOperationAsync(st, FB_CANCEL_RAISE), this.handle, st)
       .catch(() => undefined)
       .finally(() => st.disposeSync());
   }
@@ -364,7 +365,21 @@ export class NativeAttachment {
     const merged = mergeTransactionOptions(this.options.defaultTransaction, options);
     const tpb = buildTpb(merged);
     const tra = await this.withLock(() => this.call((st) => this.handle.startTransactionAsync(st, tpb.length, tpb)));
-    return new NativeTransaction(this, tra!, merged);
+    const tx = new NativeTransaction(this, tra!, merged);
+    this.openTx.add(tx);
+    return tx;
+  }
+
+  /** @internal The transaction finished (commit/rollback succeeded). */
+  untrackTransaction(tx: NativeTransaction): void {
+    this.openTx.delete(tx);
+  }
+
+  /** Roll back every transaction still open here (call under the lock). */
+  private async rollbackOpen(): Promise<void> {
+    const open = [...this.openTx];
+    this.openTx.clear();
+    for (const tx of open) await tx.abandon();
   }
 
   async transaction<T>(fn: (tx: NativeTransaction) => Promise<T>, options?: TransactionOptions): Promise<T> {
@@ -785,7 +800,8 @@ export class NativeAttachment {
             if (b.eof) break;
           }
         } finally {
-          await rs.closeAsync(this.status).catch(() => undefined);
+          // `rs` has no use after this await: pin it (see keepAlive).
+          await keepAlive(rs.closeAsync(this.status), rs).catch(() => undefined);
         }
       } else {
         const out = ns.outputs.length ? Buffer.alloc(ns.outLength) : undefined;
@@ -962,19 +978,30 @@ export class NativeAttachment {
     this.assertOpen();
     await this.withLock(async () => {
       this.generationNo++;
+      await this.rollbackOpen();
       await this.freeAll();
       await this.handle.detachAsync(this.status).catch(() => undefined);
       this.handle = await NativeAttachment.establish(this.client, this.raw, this.options, 'attach');
     });
   }
 
+  /**
+   * Roll back the transactions still open on this attachment, free cached
+   * statements and detach. Like core's `disconnect()`, a failing detach (a
+   * dead connection) is not reported: the attachment is closed either way.
+   * (fbclient refuses to detach while transactions are open — "cannot
+   * disconnect database with open transactions" — hence the rollbacks.)
+   */
   async disconnect(): Promise<void> {
     if (this.detached) return;
     this.detached = true;
     await this.withLock(async () => {
-      await this.freeAll();
       try {
+        await this.rollbackOpen();
+        await this.freeAll();
         await this.call((st) => this.handle.detachAsync(st));
+      } catch {
+        // Connection already dead — nothing left to close.
       } finally {
         this.gone = true;
       }
@@ -985,6 +1012,7 @@ export class NativeAttachment {
     this.assertOpen();
     this.detached = true;
     await this.withLock(async () => {
+      await this.rollbackOpen();
       await this.freeAll();
       try {
         await this.call((st) => this.handle.dropDatabaseAsync(st));
@@ -1019,7 +1047,7 @@ export class NativeEventListener extends EventEmitter {
   async close(): Promise<void> {
     const cb = this.cb;
     this.cb = null;
-    if (cb) await cb.api.cancelEvent(cb.handle);
+    if (cb) await keepAlive(cb.api.cancelEvent(cb.handle), cb.handle);
   }
 }
 
@@ -1139,8 +1167,7 @@ export class NativeTransaction {
     this.assertActive();
     await this.att.withLock(async () => {
       await this.att.call((st) => this.tra.commitAsync(st));
-      this.finished = true;
-      this.releaseBlobs();
+      this.finish();
     });
   }
 
@@ -1148,9 +1175,33 @@ export class NativeTransaction {
     this.assertActive();
     await this.att.withLock(async () => {
       await this.att.call((st) => this.tra.rollbackAsync(st));
-      this.finished = true;
-      this.releaseBlobs();
+      this.finish();
     });
+  }
+
+  private finish(): void {
+    this.finished = true;
+    this.releaseBlobs();
+    this.att.untrackTransaction(this);
+  }
+
+  /**
+   * @internal Roll back, ignoring errors, because the attachment is closing
+   * (call under its lock). Afterwards the transaction is finished.
+   */
+  async abandon(): Promise<void> {
+    if (this.finished) return;
+    try {
+      await this.att.call((st) => this.tra.rollbackAsync(st));
+    } catch {
+      try {
+        this.tra.releaseSync(); // the detach (or the dead connection) ends it server-side
+      } catch {
+        /* already gone */
+      }
+    }
+    this.finished = true;
+    this.releaseBlobs();
   }
 
   async commitRetaining(): Promise<void> {
