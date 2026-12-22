@@ -220,6 +220,13 @@ const { rows, columns } = await db.run('select * from invoices', [], { rowMode: 
 // columns[i].name is the positional header for rows[n][i]
 ```
 
+Each column also carries `sqlType` (`VARCHAR(50)`, `NUMERIC(10,2)`, …),
+`length`, `subType`, `scale` (SQL sign: 2 for `NUMERIC(9,2)`), `charset`,
+`charLength`, `alias`, `owner` and `relationAlias`, at no extra round trip.
+`{ columnMetadata: 'catalog' }` adds NUMERIC/DECIMAL `precision`, `domain` and
+`declaredCharset` with one catalog lookup in the query's own transaction. See
+[docs/guide/queries.md](docs/guide/queries.md#column-metadata-array-rows).
+
 `rowMode: 'array'` preserves duplicate/aliased column names positionally —
 intended for ORM adapters and grid UIs.
 

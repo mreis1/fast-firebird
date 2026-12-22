@@ -613,3 +613,31 @@ v0.3.0 is therefore the first npm release since 0.1.0; its notes point
 readers at the 0.2.0 notes. Release checklist for next time: bump
 package.json versions and CHANGELOG.md in the release PR, merge to main,
 green CI on main, THEN tag + GitHub Release (publish.yml).
+
+## Status 2026-12-22 — DM-26 full result metadata
+
+`QueryResult.columns` now carries the whole statement describe: `sqlType`
+(full text, e.g. `VARCHAR(50)`, `NUMERIC(?,2)`), `length`, `subType`, `scale`
+(SQL sign, >= 0, exact numerics only), `precision` (DECFLOAT), `charset`
+(wire charset: text is transliterated to the connection charset, text blobs
+too; NONE/OCTETS never), `charLength`, `alias`, `owner`, `relationAlias`.
+`type` unchanged. Derivation is pure (`api/column-info.ts`), built once per
+statement (WeakMap on the outputs array), shared with native through
+`@fast-firebird/core/internal`.
+
+`QueryOptions.columnMetadata: 'catalog'` (default `'describe'`): one catalog
+statement on RDB$RELATION_FIELDS + RDB$FIELDS in the caller's transaction,
+after the main statement's responses are drained; adds NUMERIC/DECIMAL
+`precision`, `domain` (user domains only), `declaredCharset`. Name chosen to
+say where the data comes from and that it costs a catalog read. No cache
+(DDL from other attachments is invisible; per-call reads follow the
+transaction's snapshot). The SQL is version-neutral; on FB6 a relation.field
+matching rows in two schemas is left untouched (the describe has no schema:
+`isc_info_sql_relation_schema` = 33 exists in FB6, but older servers answer
+unknown describe items with isc_info_error, so adding it needs a
+protocol-gated describe — open follow-up). Verified on FB3/4/5/6: no extra
+transaction (next transaction id), exactly +1 round trip warm.
+
+Open: selectable-procedure outputs (RDB$PROCEDURE_PARAMETERS) are not looked
+up; FB6 schema in the describe (item 33) gated on protocol >= 20.
+

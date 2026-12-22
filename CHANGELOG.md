@@ -3,6 +3,26 @@
 Release notes for `@fast-firebird/core` and `@fast-firebird/drizzle`, which
 are versioned together. Each version is also a GitHub Release.
 
+## Unreleased
+
+### Added
+
+- **Full result metadata in `QueryResult.columns`**: every `ColumnInfo` now
+  also has `sqlType` (`VARCHAR(50)`, `CHAR(10)`, `NUMERIC(?,2)`,
+  `DECFLOAT(34)`, `BLOB SUB_TYPE BINARY`, …), `length` (bytes on the wire),
+  `subType`, `scale` (SQL sign: `2` for `NUMERIC(9,2)`; Firebird's raw `-2` is
+  still in `PreparedStatement.outputs`), `precision` (DECFLOAT), `charset`
+  (the charset the value arrives in), `charLength`, `alias`, `owner` and
+  `relationAlias`. They come from the prepare describe: no extra round trip.
+  `type` is unchanged. Also in `@fast-firebird/native`, which never sets
+  `relationAlias`.
+- **`columnMetadata: 'catalog'`** query option: reads `RDB$RELATION_FIELDS` /
+  `RDB$FIELDS` in the query's own transaction (no new transaction, no commit)
+  to add NUMERIC/DECIMAL `precision` (so `sqlType` becomes `NUMERIC(10,2)`),
+  `domain` and `declaredCharset` to columns that come from a table or view.
+  Costs one extra statement per call; nothing is cached. Works with
+  `@fast-firebird/native` too.
+
 ## 0.3.0 (2026-12-21)
 
 Correctness fixes found while reviewing node-firebird's recent history, exact

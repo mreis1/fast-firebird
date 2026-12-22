@@ -24,28 +24,14 @@ import { Blob, type BlobScope } from './blob.js';
 import { FirebirdError } from './errors.js';
 import { normalizeParams, type QueryParams } from './named-params.js';
 import type { SqlVarDesc } from '../protocol/info.js';
+import { applyCatalog, catalogRelations, catalogSql, describeColumn, wireCharsetId, type ColumnInfo, type ColumnMetadataMode } from './column-info.js';
 import type { WireConnection } from '../protocol/wire.js';
 import { CancelScope, throwIfAborted } from './cancel.js';
 import { clampTimeout, NUMERICS_MODES, oneOf, resolveDatesMode, resolveReadAhead, type BlobMode, type BlobReadAheadOption, type BlobsOption, type ResolvedOptions, type ResolvedReadAhead } from './options.js';
 
 export type Row = Record<string, unknown>;
 
-/** One output column of a statement run, in row/position order. */
-export interface ColumnInfo {
-  /**
-   * The key this column has in result rows: alias if the query set one, else
-   * the field name (case per `lowercaseKeys`). In `rowMode:'array'` this is
-   * the positional header for the same index.
-   */
-  name: string;
-  /** Underlying field name from the server describe (aliases don't hide it). */
-  field?: string;
-  /** Source table/view; undefined for computed expressions. */
-  relation?: string;
-  /** Friendly SQL type name: VARCHAR, INTEGER, BLOB SUB_TYPE TEXT, … */
-  type: string;
-  nullable: boolean;
-}
+export type { ColumnInfo, ColumnMetadataMode } from './column-info.js';
 
 export interface QueryResult<T = Row> {
   rows: T[];
@@ -126,6 +112,17 @@ export interface QueryOptions {
    * `FirebirdConnectionOptions.statementTimeoutMs`.
    */
   statementTimeoutMs?: number;
+  /**
+   * Detail level of `QueryResult.columns`. 'describe' (default) uses only
+   * what the prepare already returned: zero extra round trips. 'catalog'
+   * additionally reads RDB$RELATION_FIELDS / RDB$FIELDS for the columns that
+   * come from a table or view — NUMERIC/DECIMAL `precision`, `domain`,
+   * `declaredCharset` — with ONE extra statement run IN THE SAME
+   * TRANSACTION as the query (no new transaction, no commit; it sees the
+   * catalog as that transaction does). Nothing is cached across runs. Has
+   * no effect on `queryStream` (which exposes no columns).
+   */
+  columnMetadata?: ColumnMetadataMode;
 }
 
 /** A network-op serializer (Attachment.withLock). */
@@ -233,40 +230,34 @@ function isBlobType(t: number): boolean {
   return t === SqlType.BLOB;
 }
 
-const SQL_TYPE_NAMES: Record<number, string> = {
-  [SqlType.TEXT]: 'CHAR',
-  [SqlType.VARYING]: 'VARCHAR',
-  [SqlType.SHORT]: 'SMALLINT',
-  [SqlType.LONG]: 'INTEGER',
-  [SqlType.FLOAT]: 'FLOAT',
-  [SqlType.DOUBLE]: 'DOUBLE PRECISION',
-  [SqlType.D_FLOAT]: 'DOUBLE PRECISION',
-  [SqlType.TIMESTAMP]: 'TIMESTAMP',
-  [SqlType.BLOB]: 'BLOB',
-  [SqlType.ARRAY]: 'ARRAY',
-  [SqlType.QUAD]: 'QUAD',
-  [SqlType.TYPE_TIME]: 'TIME',
-  [SqlType.TYPE_DATE]: 'DATE',
-  [SqlType.INT64]: 'BIGINT',
-  [SqlType.INT128]: 'INT128',
-  [SqlType.TIMESTAMP_TZ]: 'TIMESTAMP WITH TIME ZONE',
-  [SqlType.TIMESTAMP_TZ_EX]: 'TIMESTAMP WITH TIME ZONE',
-  [SqlType.TIME_TZ]: 'TIME WITH TIME ZONE',
-  [SqlType.TIME_TZ_EX]: 'TIME WITH TIME ZONE',
-  [SqlType.DEC16]: 'DECFLOAT(16)',
-  [SqlType.DEC34]: 'DECFLOAT(34)',
-  [SqlType.BOOLEAN]: 'BOOLEAN',
-  [SqlType.NULL]: 'NULL',
-};
+/**
+ * Describe-derived column metadata, built once per statement description
+ * (the outputs array is owned by the prepared statement, so this lives as
+ * long as the statement does).
+ */
+const describedColumns = new WeakMap<SqlVarDesc[], Omit<ColumnInfo, 'name'>[]>();
 
-/** Friendly SQL type name for a described column. */
-function sqlTypeName(d: SqlVarDesc): string {
-  // Scaled integers are NUMERIC/DECIMAL on the wire (subType 2 = DECIMAL).
-  if (d.scale < 0 && (d.type === SqlType.SHORT || d.type === SqlType.LONG || d.type === SqlType.INT64 || d.type === SqlType.INT128)) {
-    return d.subType === 2 ? 'DECIMAL' : 'NUMERIC';
+function columnMetas(outputs: SqlVarDesc[]): Omit<ColumnInfo, 'name'>[] {
+  let metas = describedColumns.get(outputs);
+  if (!metas) {
+    metas = outputs.map((d) => describeColumn({ ...d, charsetId: wireCharsetId(d) }));
+    describedColumns.set(outputs, metas);
   }
-  if (d.type === SqlType.BLOB && d.subType === 1) return 'BLOB SUB_TYPE TEXT';
-  return SQL_TYPE_NAMES[d.type] ?? `SQL_TYPE_${d.type}`;
+  return metas;
+}
+
+/**
+ * `columnMetadata: 'catalog'`: one catalog statement in the caller's
+ * transaction (statement cache applies; the op-lock is already held).
+ */
+async function enrichFromCatalog(ctx: SessionContext, txHandle: number, columns: ColumnInfo[]): Promise<void> {
+  const relations = catalogRelations(columns);
+  if (relations.length === 0) return;
+  const res = await runStatement(ctx, txHandle, catalogSql(relations.length), relations, {
+    query: { rowMode: 'array' },
+    txAlive: () => true,
+  });
+  applyCatalog(columns, res.rows as unknown as unknown[][]);
 }
 
 /**
@@ -333,11 +324,11 @@ class RowMapper {
     this.hasKeptEagerBlobs = keptEagerBlobs;
 
     this.columns = [];
+    const metas = columnMetas(outputs);
     for (let i = 0; i < outputs.length; i++) {
       const key = this.keys[i];
       if (key == null) continue;
-      const d = outputs[i]!;
-      this.columns.push({ name: key, field: d.field, relation: d.relation, type: sqlTypeName(d), nullable: d.nullable });
+      this.columns.push({ name: key, ...metas[i]! });
     }
 
     this.scope = keptLazyBlobs
@@ -528,6 +519,10 @@ export async function executePrepared(
   if (closeCursorAfter && isSelect) {
     freeStatement(wire, info.handle, FreeStatement.DSQL_close);
   }
+
+  // 5. Optional catalog metadata, same transaction (after every response of
+  //    the main statement has been consumed).
+  if (run.query.columnMetadata === 'catalog') await enrichFromCatalog(ctx, txHandle, mapper.columns);
 
   return { rows: rows.map((r) => mapper.shape(r)), rowsAffected, columns: mapper.columns };
 }
