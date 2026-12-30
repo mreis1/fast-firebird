@@ -108,6 +108,33 @@ export interface FirebirdConnectionOptions {
    * e.g. SYSDBA). Ignored on plain `connect`.
    */
   owner?: string | null;
+  /**
+   * Attach WITHOUT firing database-level triggers (`isc_dpb_no_db_triggers`,
+   * the item behind `isql -nodbtriggers` / `gbak -nodbtriggers`). Default false.
+   *
+   * Use it to read a database copy exactly as it is (comparison / audit
+   * tools), or to get back into a database whose ON CONNECT trigger is broken.
+   *
+   * Skips only DATABASE triggers: ON CONNECT, ON DISCONNECT, ON TRANSACTION
+   * START / COMMIT / ROLLBACK. DDL triggers (`BEFORE/AFTER ANY DDL STATEMENT`)
+   * are database-level too and are skipped as well. Table (DML) triggers still
+   * fire normally.
+   *
+   * **Permission required** — otherwise the server REJECTS the connection
+   * (`FirebirdError`, gdsCode 335544788 `isc_adm_task_denied`, SQLSTATE
+   * 28000, "Unable to perform operation"); it never silently connects with
+   * the triggers on:
+   * - Firebird 3: SYSDBA, the database owner, or a user connected WITH the
+   *   `RDB$ADMIN` role (`role: 'RDB$ADMIN'` — a grant alone is not enough).
+   * - Firebird 4+: the `IGNORE_DB_TRIGGERS` system privilege (the error adds
+   *   "System privilege IGNORE_DB_TRIGGERS is missing"). SYSDBA, the owner
+   *   and `RDB$ADMIN` have it; a custom role can be given it
+   *   (`create role r set system privileges to IGNORE_DB_TRIGGERS; grant r to u;`
+   *   then connect with `role: 'R'`).
+   *
+   * Applies to every connection a pool opens and to `reconnect()`.
+   */
+  noDBTriggers?: boolean;
   /** Connection charset (lc_ctype). Default UTF8. */
   charset?: string;
   /** Compatibility alias for charset. */
@@ -361,6 +388,8 @@ export interface ResolvedOptions {
   role: string | null;
   searchPath: string | null;
   owner: string | null;
+  /** Send isc_dpb_no_db_triggers. */
+  noDBTriggers: boolean;
   charset: string;
   lowercaseKeys: boolean;
   pageSize: number;
@@ -447,6 +476,7 @@ export function resolveOptions(raw: FirebirdConnectionOptions & LegacyOptionAlia
     role: raw.role ?? null,
     searchPath: Array.isArray(raw.searchPath) ? raw.searchPath.join(', ') : (raw.searchPath ?? null),
     owner: raw.owner ?? null,
+    noDBTriggers: raw.noDBTriggers === true,
     charset: (raw.charset ?? raw.encoding ?? 'UTF8').toUpperCase(),
     lowercaseKeys: raw.lowercaseKeys ?? raw.lowercase_keys ?? false,
     pageSize: raw.pageSize ?? 8192,
