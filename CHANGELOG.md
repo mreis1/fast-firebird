@@ -3,10 +3,28 @@
 Release notes for `@fast-firebird/core` and `@fast-firebird/drizzle`, which
 are versioned together. Each version is also a GitHub Release.
 
-## Unreleased
+## 0.4.0 (2026-12-30)
 
 ### Added
 
+- **Diagnostics through `node:diagnostics_channel`**: tracing channels
+  `fast-firebird:query` (query, stream, prepare, prepared, batch, script),
+  `fast-firebird:connect` (attach, create, reconnect),
+  `fast-firebird:transaction` (start, commit, rollback, retaining, restart)
+  and `fast-firebird:pool:acquire` (`waitMs`), plus the plain channel
+  `fast-firebird:pool:release` (`heldMs`). Payloads carry a connection
+  descriptor (never the password), row counts and `roundTrips`. Parameters
+  only with the new connection option `diagnostics: { includeParams: true }`.
+  Zero cost without subscribers. See the diagnostics guide (OpenTelemetry
+  example included).
+- **`Pool` is generic over a connection type with an injected connector**:
+  `createPool(options, connect)` and the exported types `PoolConnector`,
+  `PoolableConnection`, `PoolTransaction`, `PoolSettings`, `PoolTarget`.
+  The default (`createPool(options)`) is unchanged and still pools
+  `Attachment`s; this is what `@fast-firebird/native` builds its pool on.
+- `BlobHandle` type (the common surface of a lazy blob handle) and a
+  `@fast-firebird/core/internal` subpath for sibling packages (not a public
+  API: no semver guarantee).
 - **Full result metadata in `QueryResult.columns`**: every `ColumnInfo` now
   also has `typeDeclaration` (`VARCHAR(50)`, `CHAR(10)`, `NUMERIC(?,2)`,
   `DECFLOAT(34)`, `BLOB SUB_TYPE BINARY`, …), the raw wire describe exactly

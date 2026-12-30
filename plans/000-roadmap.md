@@ -547,6 +547,10 @@ Open, in order:
 4. Last: re-run benchmarks against a pinned current node-firebird and refresh
    the migration guide.
 
+**v0.4.0 (2026-12-30)** ships diagnostics_channel (DM-18), the generic pool, full
+result metadata (DM-26, DM-27), `noDBTriggers` (DM-28) and bounded pool checks
+(DM-29); see `CHANGELOG.md`. `@fast-firebird/native` stays private/experimental.
+
 **v0.3.0 (2026-12-21)** ships everything below; the final text is in
 `CHANGELOG.md` and the GitHub Release. Draft kept for history:
 
