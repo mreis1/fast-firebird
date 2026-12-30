@@ -10,6 +10,7 @@ import type { SqlVarDesc } from '../protocol/info.js';
 import type { ParamValue } from '../protocol/msgcodec.js';
 import type { Attachment } from './attachment.js';
 import type { Transaction } from './transaction.js';
+import { queryTracer, traceQuery } from './diagnostics.js';
 
 /**
  * An explicitly prepared statement, pinned outside the LRU cache.
@@ -67,7 +68,13 @@ export class PreparedStatement {
   }
 
   /** Run inside an explicit transaction, or a one-shot one when omitted. */
-  async run<T = Row>(params: QueryParams = [], tx?: Transaction, options?: QueryOptions): Promise<QueryResult<T>> {
+  run<T = Row>(params: QueryParams = [], tx?: Transaction, options?: QueryOptions): Promise<QueryResult<T>> {
+    return queryTracer.hasSubscribers
+      ? traceQuery(this.att, 'prepared', this.sql, params, tx?.handle, () => this.runUntraced<T>(params, tx, options))
+      : this.runUntraced<T>(params, tx, options);
+  }
+
+  private async runUntraced<T = Row>(params: QueryParams, tx?: Transaction, options?: QueryOptions): Promise<QueryResult<T>> {
     this.assertOpen();
     const bound = this.bind(params);
     if (tx) {
@@ -126,7 +133,13 @@ export class PreparedStatement {
    * calls reuse the prepared handle: zero prepare cost per batch. See
    * `Attachment.executeBatch`.
    */
-  async executeBatch(rows: BatchRows, tx?: Transaction, options?: BatchOptions): Promise<BatchResult> {
+  executeBatch(rows: BatchRows, tx?: Transaction, options?: BatchOptions): Promise<BatchResult> {
+    return queryTracer.hasSubscribers
+      ? traceQuery(this.att, 'batch', this.sql, undefined, tx?.handle, () => this.executeBatchUntraced(rows, tx, options))
+      : this.executeBatchUntraced(rows, tx, options);
+  }
+
+  private async executeBatchUntraced(rows: BatchRows, tx?: Transaction, options?: BatchOptions): Promise<BatchResult> {
     this.assertOpen();
     if (tx) {
       return this.att.withLock(() =>

@@ -4,7 +4,8 @@ import { readResponseWithAuth, type PendingAuth } from './handshake.js';
 import type { WireConnection } from './wire.js';
 import type { ResolvedOptions } from '../api/options.js';
 
-function buildDpb(opts: ResolvedOptions, dpbAuthData: string | null, forCreate: boolean): Buffer {
+/** Builds the attach/create DPB. Exported for unit tests. @internal */
+export function buildDpb(opts: ResolvedOptions, dpbAuthData: string | null, forCreate: boolean): Buffer {
   const pb = new ParamBuffer(Dpb.version1);
   pb.string(Dpb.lc_ctype, opts.charset);
   pb.bytes(Dpb.utf8_filename, Buffer.alloc(0));
@@ -15,6 +16,13 @@ function buildDpb(opts: ResolvedOptions, dpbAuthData: string | null, forCreate: 
   if (opts.searchPath) pb.string(Dpb.search_path, opts.searchPath);
   // FB4+ item — FB3 ignores the unknown tag (verified live).
   if (opts.sessionTimeZone) pb.string(Dpb.session_time_zone, opts.sessionTimeZone);
+  // isc_dpb_no_db_triggers — same item as `isql -nodbtriggers` / `gbak
+  // -nodbtriggers`. Only sent when requested, so the default DPB is unchanged.
+  // The server REJECTS the attach (it does not silently fire the triggers)
+  // when the user lacks the right: FB3 — SYSDBA, the database owner or the
+  // RDB$ADMIN role; FB4+ — the IGNORE_DB_TRIGGERS system privilege (held by
+  // RDB$ADMIN, grantable to a custom role).
+  if (opts.noDBTriggers) pb.byte(Dpb.no_db_triggers, 1);
   pb.int32(Dpb.process_id, process.pid);
   pb.string(Dpb.process_name, (process.title || 'node').slice(-250));
   if (forCreate) {

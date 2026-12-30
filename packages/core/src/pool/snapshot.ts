@@ -138,6 +138,10 @@ export async function runSharedSnapshot<T>(
   options: SharedSnapshotOptions = {},
 ): Promise<T> {
   return pool.use(async (conn) => {
+    if (typeof conn.protocolVersion !== 'number') {
+      // Reached only from untyped code: Pool.snapshot is typed for core pools.
+      throw new FirebirdError('Shared snapshots need @fast-firebird/core (wire protocol) connections');
+    }
     if (conn.protocolVersion < 16) {
       throw new FirebirdError(
         `Shared snapshots require Firebird 4+ (isc_tpb_at_snapshot_number, wire protocol 16); ` +

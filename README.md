@@ -84,6 +84,7 @@ transaction scoping, the statement-cache metadata-pinning caveat), and the
 - **Blobs** — eager or lazy (per subtype, per column), 64KB segments with cross-blob pipelining, partial reads (`head()`) with resume, streaming reads/writes, read-ahead for streams, batch prefetch, `toFile()`, FB5/FB6 inline blobs (small blobs cost zero round trips)
 - **Types** — every scalar type including DECFLOAT(16/34), INT128, and zone-preserving `ZonedDate`
 - **Transactions** — isolation/read-only/lock-wait options, connection-wide `defaultTransaction`, `restart()`, nested transactions via savepoints, opt-in RO→RW auto-upgrade, `await using` support, FB4+ READ CONSISTENCY and shared snapshots (`pool.mapSnapshot`: consistent parallel reads across connections)
+- **Observability** — `node:diagnostics_channel` tracing channels for queries, streams, batches, scripts, connects, transactions and pool checkouts, each with its round-trip count; APM/OpenTelemetry subscribers need no app change, parameters left out unless opted in, zero cost with no subscriber ([guide](docs/guide/diagnostics.md))
 - **Ecosystem** — connection pool, `POST_EVENT` listener, Services API (server info, gstat, gbak backup/restore, nbackup incremental backup/restore), isql-faithful script runner (client commands processed driver-side: `COMMIT`/`ROLLBACK`, `SET TRANSACTION`, `SET AUTODDL`, `RECONNECT`), Drizzle ORM adapter (with nested transactions, plain-SQL migrator, RDB$ introspection → schema codegen), legacy `CHARSET NONE` transcoding toolkit
 
 ## Queries
@@ -218,6 +219,14 @@ nullability, exactly as the columns appear in the rows:
 const { rows, columns } = await db.run('select * from invoices', [], { rowMode: 'array' });
 // columns[i].name is the positional header for rows[n][i]
 ```
+
+Each column also carries `typeDeclaration` (`VARCHAR(50)`, `NUMERIC(10,2)`, …),
+the raw describe (`sqlType` code without the nullable bit, `subType`,
+`rawScale`, `length`), `scale` (SQL sign: 2 for `NUMERIC(9,2)`), `charset`,
+`charLength`, `alias`, `owner` and `relationAlias`, at no extra round trip.
+`{ columnMetadata: 'catalog' }` adds NUMERIC/DECIMAL `precision`, `domain` and
+`declaredCharset` with one catalog lookup in the query's own transaction. See
+[docs/guide/queries.md](docs/guide/queries.md#column-metadata-array-rows).
 
 `rowMode: 'array'` preserves duplicate/aliased column names positionally —
 intended for ORM adapters and grid UIs.
@@ -626,7 +635,9 @@ Each pooled connection is a full `Attachment` with its own statement cache, so
 warm statements survive across acquire/release (acquire is LIFO — the warmest
 connection is handed out next). The pool enforces `max` concurrency, validates
 connections with `op_ping` on borrow, evicts idle connections down to `min`,
-and times out `acquire` when saturated.
+and times out `acquire` when saturated. The borrow ping is bounded by
+`validateTimeoutMs` (default 5000 ms): a half-open idle connection that never
+answers is closed hard and replaced instead of hanging `acquire()`.
 
 For DDL-heavy deployments (apps that migrate themselves, admin tools),
 `statementCache: 'clear-on-release'` frees each connection's cached statements
@@ -880,6 +891,27 @@ Both options are silently ignored by pre-FB6 servers, so they're safe to set
 in configs shared across versions. FB6 support is tracked against the
 `firebirdsql/firebird:6-snapshot` image in CI (the same suite as FB3/4/5); a
 canary test watches for the arrival of upstream JSON support.
+
+## Attaching without database triggers (`noDBTriggers`)
+
+`noDBTriggers: true` attaches without firing database-level triggers
+(`isc_dpb_no_db_triggers`, as `isql -nodbtriggers` / `gbak -nodbtriggers`):
+ON CONNECT / ON DISCONNECT, ON TRANSACTION START / COMMIT / ROLLBACK and DDL
+triggers are skipped; table (DML) triggers still fire. Useful to read a
+database copy exactly as it is (comparison / audit tools), or to recover from
+a broken ON CONNECT trigger. Applies to pool connections and `reconnect()`.
+
+```ts
+const db = await connect({ host, database, user: 'SYSDBA', password, noDBTriggers: true });
+```
+
+**Permission required** — otherwise the connection is rejected
+(`isc_adm_task_denied`, SQLSTATE 28000), never opened with the triggers on:
+Firebird 3 — SYSDBA, the database owner, or a user connected with the
+`RDB$ADMIN` role; Firebird 4+ — the `IGNORE_DB_TRIGGERS` system privilege
+(`RDB$ADMIN` has it; `create role r set system privileges to
+IGNORE_DB_TRIGGERS; grant r to u;` then connect with `role: 'R'`). See the
+[getting-started guide](docs/guide/getting-started.md#attaching-without-database-triggers-nodbtriggers).
 
 ## Authentication, encryption & compression
 

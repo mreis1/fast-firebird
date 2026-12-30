@@ -1,0 +1,44 @@
+{
+  "name": "@fast-firebird/native",
+  "version": "0.0.0",
+  "private": true,
+  "description": "EXPERIMENTAL: run the @fast-firebird API over the official Firebird client library (fbclient), including embedded mode",
+  "license": "MIT",
+  "author": "mreis1 (https://github.com/mreis1)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mreis1/fast-firebird.git",
+    "directory": "packages/native"
+  },
+  "homepage": "https://github.com/mreis1/fast-firebird#readme",
+  "bugs": "https://github.com/mreis1/fast-firebird/issues",
+  "engines": {
+    "node": ">=22"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsup src/index.ts --format esm,cjs --dts --sourcemap --clean --shims",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:docker": "bash scripts/test-docker.sh"
+  },
+  "dependencies": {
+    "@fast-firebird/core": "workspace:*",
+    "node-firebird-native-api": "^3.3.0"
+  },
+  "devDependencies": {
+    "tsup": "^8.4.0"
+  },
+  "keywords": ["firebird", "firebirdsql", "fbclient", "embedded", "native", "driver"]
+}

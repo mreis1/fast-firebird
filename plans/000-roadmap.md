@@ -539,13 +539,17 @@ Open, in order:
    `resetOnRelease`; ChaCha as default crypt for a release that may change
    defaults; executeBatch ignores statementTimeoutMs; audit other
    "throw while writing a packet" paths.
-   Remaining candidates: DM-16 fbclient, DM-17 WASM, DM-18 diagnostics.
+   Remaining candidates: DM-16 fbclient, DM-17 WASM (DM-18 diagnostics done: see release note).
    Earlier list: exact numerics, query timeouts/cancel, skipping the ping
    on recently used pool connections, string/Temporal dates, auth/crypt
    negotiation, shared snapshots, optional fbclient backend. (The WONT DO on
    #13 was about native *acceleration*; a backend is a separate question.)
 4. Last: re-run benchmarks against a pinned current node-firebird and refresh
    the migration guide.
+
+**v0.4.0 (2026-12-30)** ships diagnostics_channel (DM-18), the generic pool, full
+result metadata (DM-26, DM-27), `noDBTriggers` (DM-28) and bounded pool checks
+(DM-29); see `CHANGELOG.md`. `@fast-firebird/native` stays private/experimental.
 
 **v0.3.0 (2026-12-21)** ships everything below; the final text is in
 `CHANGELOG.md` and the GitHub Release. Draft kept for history:
@@ -588,6 +592,13 @@ Open, in order:
 > - `authPlugins` allow-list; `wireCryptPlugin` accepts an ordered list and is
 >   chosen from the server's list; the accepted auth plugin is remembered per
 >   host:port and user (on by default; `rememberAuthPlugin: false`).
+> - Diagnostics through `node:diagnostics_channel`: TracingChannels
+>   `fast-firebird:query`, `:connect`, `:transaction`, `:pool:acquire`, plain
+>   channel `fast-firebird:pool:release`. Payloads give SQL, operation,
+>   database/host/port/user (never the password), protocol version, row
+>   counts and the number of round trips. Parameters only with
+>   `diagnostics: { includeParams: true }`. Nothing is built when nobody
+>   subscribes. See docs/guide/diagnostics.md.
 >
 > **Behavior changes to note:** `wireCrypt: 'enabled'` against a server with
 > `WireCrypt = Disabled` now connects unencrypted, as fbclient does (it used
@@ -606,3 +617,63 @@ v0.3.0 is therefore the first npm release since 0.1.0; its notes point
 readers at the 0.2.0 notes. Release checklist for next time: bump
 package.json versions and CHANGELOG.md in the release PR, merge to main,
 green CI on main, THEN tag + GitHub Release (publish.yml).
+
+## Status 2026-12-22 — DM-26 full result metadata
+
+`QueryResult.columns` now carries the whole statement describe:
+`typeDeclaration` (full text, e.g. `VARCHAR(50)`, `NUMERIC(?,2)`), the raw
+describe untouched (`sqlType` = numeric sqltype code without the nullable
+bit, `subType`, `rawScale` = sqlscale as sent, `length`), `scale`
+(SQL sign, >= 0, exact numerics only), `precision` (DECFLOAT), `charset`
+(wire charset: text is transliterated to the connection charset, text blobs
+too; NONE/OCTETS never), `charLength`, `alias`, `owner`, `relationAlias`.
+`type` unchanged. Derivation is pure (`api/column-info.ts`), built once per
+statement (WeakMap on the outputs array), shared with native through
+`@fast-firebird/core/internal`.
+
+`QueryOptions.columnMetadata: 'catalog'` (default `'describe'`): one catalog
+statement on RDB$RELATION_FIELDS + RDB$FIELDS in the caller's transaction,
+after the main statement's responses are drained; adds NUMERIC/DECIMAL
+`precision`, `domain` (user domains only), `declaredCharset`. Name chosen to
+say where the data comes from and that it costs a catalog read. No cache
+(DDL from other attachments is invisible; per-call reads follow the
+transaction's snapshot). The SQL is version-neutral; on FB6 a relation.field
+matching rows in two schemas is left untouched (the describe has no schema:
+`isc_info_sql_relation_schema` = 33 exists in FB6, but older servers answer
+unknown describe items with isc_info_error, so adding it needs a
+protocol-gated describe — open follow-up). Verified on FB3/4/5/6: no extra
+transaction (next transaction id), exactly +1 round trip warm.
+
+Follow-up decision (before release): the first cut put the declaration text
+in `sqlType` and only a corrected (positive) scale on `ColumnInfo`, which
+loses the exact wire describe. Chosen shape: `sqlType` is the numeric
+sqltype code (nullable bit clear; `nullable` carries it), the text moved to
+`typeDeclaration`, `scale` stays SQL-style, and `rawScale` (sqlscale as sent,
+always present) is added. Both fields were unreleased, so no released API
+changes. Native reports the same code and rawScale from getType/getScale.
+
+Open: selectable-procedure outputs (RDB$PROCEDURE_PARAMETERS) are not looked
+up; FB6 schema in the describe (item 33) gated on protocol >= 20.
+
+
+## Status 2026-12-30 — `noDBTriggers` connection option
+
+`noDBTriggers: true` adds `isc_dpb_no_db_triggers` (72, ibase.h; value byte 1,
+as gbak sends it; isql sends an int 1, the server reads `getInt() != 0`) to the
+attach DPB, in core (`protocol/attach.ts`) and native (`attachment.ts`).
+Same item as `isql -nodbtriggers` / `gbak -nodbtriggers`. Default false: the
+DPB is byte-for-byte unchanged (unit test). Flows through `ResolvedOptions`,
+so pool connections and `reconnect()` carry it (unit tests with a mocked
+transport, plus integration). No legacy alias (node-firebird only had the
+constant, no option).
+
+Verified on FB3/4/5/6 (core) and through fbclient (native, FB3/4/5/6):
+skips ON CONNECT / ON DISCONNECT / ON TRANSACTION START / COMMIT and DDL
+triggers (server: `ATT_no_db_triggers` checked in `EXE_execute_db_triggers`
+and the DDL trigger path); table triggers still fire. Permission: FB3 —
+SYSDBA, owner, or a user connected with role RDB$ADMIN (grant alone is not
+enough); FB4+ — system privilege IGNORE_DB_TRIGGERS (custom role verified,
+RDB$ADMIN verified, owner verified). A user without it is rejected with
+isc_adm_task_denied (335544788, SQLSTATE 28000); FB4+ adds "System privilege
+IGNORE_DB_TRIGGERS is missing". Never a silent fallback. ON TRANSACTION
+ROLLBACK not exercised by the tests (same server code path).

@@ -20,6 +20,13 @@ checkouts hit the same hot statement set. The pool enforces `max` concurrency,
 validates connections with `op_ping` on borrow, evicts idle connections down
 to `min`, and times out `acquire` when saturated.
 
+The same `Pool` also pools connections opened by another backend:
+`createPool` from `@fast-firebird/native` returns this pool over
+`NativeAttachment`s (same options and methods; see [Native client
+library](./native#connection-pool) for what differs). Any connection type with
+the methods the pool uses (`PoolableConnection`) can be pooled with
+`createPool(options, connect)`, and `acquire()` returns that type.
+
 ### Validation on borrow
 
 A connection that came back to the pool less than `validateAfterIdleMs` ago
@@ -41,6 +48,42 @@ with SQLSTATE `08003` "connection shutdown". The driver then marks it dead
 (`isAlive` is `false`, also outside a pool), so the pool discards it at
 release and the next borrow gets a fresh one. Any server error with SQLSTATE
 class `08`, or "database shutdown", marks the connection dead the same way.
+
+### Bounded validation: `validateTimeoutMs`
+
+The ping on borrow (and the reset on release, see `resetOnRelease` below)
+waits at most `validateTimeoutMs` (default `5000`). That matters for
+**half-open** connections: the server went away, a firewall or NAT dropped
+the idle TCP mapping, and no FIN or RST ever reached the client. Writing the
+ping succeeds, the answer never comes, and without a bound `acquire()` would
+wait as long as `socketTimeoutMs` (default: forever).
+
+When the limit expires the pool:
+
+1. treats the connection as dead and closes its socket at once (no detach
+   round trip: it would queue behind the unanswered ping);
+2. removes it from the pool, so it is never lent, not even if the ping
+   answers later;
+3. carries on with the next idle connection, or opens a new one if there is
+   room under `max` (otherwise the acquire keeps waiting within
+   `acquireTimeoutMs`).
+
+| Option | Effect |
+|---|---|
+| `validateTimeoutMs: 5000` (default) | a borrow check unanswered for 5 s drops the connection |
+| `validateTimeoutMs: 0` | no limit (the behaviour before this option existed) |
+
+Each dead idle connection can cost up to `validateTimeoutMs` of borrow
+latency, one after the other, so keep it well below `acquireTimeoutMs`. A
+healthy ping costs nothing extra. With diagnostics on, the
+`fast-firebird:pool:acquire` context reports `validateTimeouts`: how many
+connections this acquire dropped this way (see [Diagnostics](./diagnostics)).
+To detect half-open connections that are **borrowed** (mid-query), use
+`socketTimeoutMs`, which bounds every read on the socket.
+
+With `@fast-firebird/native` the bound holds for the pool, but the timed-out
+connection can only be abandoned, not closed: see [Native client
+library](./native#known-limitations).
 
 If a borrowed connection dies, the pool discards it and opens a replacement
 for whoever is waiting. If that fails, the waiter gets the connection error
@@ -76,6 +119,7 @@ ON CONNECT triggers, so keep those cheap.
 | Cost | One round trip per release (`op_exec_immediate`, no transaction), run in the background: the borrower who released does not wait for it. The next borrower waits only if it asks for that same connection before the reset is done. |
 | Statement cache | Survives. Prepared statements stay valid and warm queries stay one round trip (verified on FB4/5/6). With `statementCache: 'clear-on-release'` the cache frees ride the reset's packet: still one round trip. |
 | Borrow ping | The reset proves the connection alive, so the next borrow inside `validateAfterIdleMs` skips the ping. |
+| Reset never answers | Bounded by `validateTimeoutMs` (default 5 s, ON DISCONNECT / ON CONNECT triggers included): the connection is closed hard and its slot goes to the next borrower. Raise the limit if your triggers legitimately take longer. |
 | Transaction left open | The server refuses the reset ("Cannot reset user session / There are open transactions"). The pool then **discards** the connection instead of reusing it, and the server rolls the transaction back when it disconnects. |
 | Reset fails mid-way | The server shuts the attachment down (SQLSTATE `08003`) and the pool discards it. |
 | Firebird 3 | There is no `ALTER SESSION RESET`, so the pool refuses to open connections: the first acquire rejects with "resetOnRelease needs Firebird 4 or later". Skipping the reset silently would leak exactly the state the option promises to clear. Drop the option for Firebird 3 servers. |

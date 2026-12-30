@@ -1,7 +1,17 @@
 export { connect, create as createDatabase, Attachment, type ConnectInput } from './api/attachment.js';
 export { Transaction, type RestartOptions } from './api/transaction.js';
 export { PreparedStatement } from './api/prepared.js';
-export { Pool, createPool, type PoolOptions, type PoolStats } from './pool/pool.js';
+export {
+  Pool,
+  createPool,
+  type PoolOptions,
+  type PoolStats,
+  type PoolSettings,
+  type PoolTarget,
+  type PoolConnector,
+  type PoolableConnection,
+  type PoolTransaction,
+} from './pool/pool.js';
 export { SharedSnapshot, type SharedSnapshotOptions } from './pool/snapshot.js';
 export {
   parseScript,
@@ -29,8 +39,20 @@ export {
   type NBackupOptions,
   type NRestoreOptions,
 } from './services/service.js';
-export type { QueryResult, Row, QueryOptions, ColumnInfo } from './api/session.js';
-export { Blob, prefetchBlobs } from './api/blob.js';
+export type { QueryResult, Row, QueryOptions, ColumnInfo, ColumnMetadataMode } from './api/session.js';
+export { Blob, prefetchBlobs, type BlobHandle } from './api/blob.js';
+export {
+  DIAGNOSTICS_CHANNELS,
+  type DiagnosticsConnectionInfo,
+  type QueryOperation,
+  type QueryTraceContext,
+  type ConnectMode,
+  type ConnectTraceContext,
+  type TransactionAction,
+  type TransactionTraceContext,
+  type PoolAcquireTraceContext,
+  type PoolReleaseMessage,
+} from './api/diagnostics.js';
 export { ZonedDate } from './types/zoned-date.js';
 export { DEFAULT_LOCK_TIMEOUT_SECONDS, type TransactionOptions, type IsolationLevel } from './protocol/transaction.js';
 export type { ParamValue, TemporalValue } from './protocol/msgcodec.js';

@@ -231,6 +231,17 @@ representation:
   stored decimal (always true up to 15 significant digits), and the exact
   string otherwise. Check `typeof` before doing arithmetic.
 
+::: warning `'safe'` numbers print exactly, but they are still doubles
+"Prints back" means JavaScript's shortest text for the number (`String(n)`,
+`JSON.stringify`) equals the stored decimal. The double behind it is the
+closest binary value, not the decimal itself: `NUMERIC(16,1)`
+`999999999999999.2` comes back as the number `999999999999999.2`, but
+`toFixed(1)` gives `'999999999999999.3'`, and arithmetic accumulates binary
+error (`0.1 + 0.2 !== 0.3`). For money, totals and anything you compute on, use
+`'string'` and do the arithmetic on integers (`bigint` in the smallest unit) or
+with a decimal library.
+:::
+
 ```ts
 const db = await connect({ …, numerics: 'string' });
 await db.query('select price from items');                         // [{ PRICE: '1234.50' }]

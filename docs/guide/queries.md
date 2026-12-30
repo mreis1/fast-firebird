@@ -92,6 +92,78 @@ const { rows, columns } = await db.run('select * from invoices', [], { rowMode: 
 // columns[i].name is the positional header for rows[n][i]
 ```
 
+Each `ColumnInfo` also carries the full describe. It costs no extra round
+trip: the prepare already returned it, and the objects are built once per
+statement.
+
+| Field | Meaning |
+|---|---|
+| `name` | Row key (alias, else field; case per `lowercaseKeys`) |
+| `field`, `relation`, `alias`, `owner`, `relationAlias` | Source column, table/view, query alias, relation owner, FROM-clause alias (`from invoices i` gives `'I'`). Expressions have no `relation` |
+| `type` | Short type name, unchanged since 0.1: `VARCHAR`, `NUMERIC`, `BLOB SUB_TYPE TEXT`, … |
+| `typeDeclaration` | Full type text: `VARCHAR(50)`, `CHAR(10)`, `NUMERIC(?,2)`, `NUMERIC(10,2)`, `DECFLOAT(34)`, `BLOB SUB_TYPE BINARY`, `TIMESTAMP WITH TIME ZONE` |
+| `sqlType` | Raw Firebird type code (`sqltype`) **without the nullable bit** (that is `nullable`): 448 VARCHAR, 452 CHAR, 500 SMALLINT, 496 INTEGER, 580 BIGINT and NUMERIC/DECIMAL stored as INT64, 32752 INT128, 482 FLOAT, 480 DOUBLE PRECISION, 570 DATE, 560 TIME, 510 TIMESTAMP, 520 BLOB, 32764 BOOLEAN |
+| `length` | Bytes on the wire (`sqllen`): characters × bytes per char for text, 8 for a BIGINT |
+| `subType` | Raw Firebird sub-type (blob sub-type, NUMERIC=1 / DECIMAL=2, charset word for text) |
+| `scale` | Digits after the decimal point, **SQL sign (≥ 0)**: `NUMERIC(9,2)` gives `2`. Set only for SMALLINT/INTEGER/BIGINT/INT128/NUMERIC/DECIMAL |
+| `rawScale` | The scale **exactly as the server sent it** (`sqlscale`), always present, never corrected: `-2` for `NUMERIC(9,2)`, `0` for an INTEGER, the charset id for a BLOB SUB_TYPE TEXT |
+| `precision` | DECFLOAT: 16 / 34. NUMERIC/DECIMAL: only with `columnMetadata: 'catalog'`, else `undefined` (and `?` in `typeDeclaration`) |
+| `charset` | CHAR/VARCHAR/text blob: the charset the value **arrives in** (see below) |
+| `charLength` | CHAR/VARCHAR length in characters |
+| `domain`, `declaredCharset` | `columnMetadata: 'catalog'` only (see below) |
+
+`charset` is the charset on the wire, not the declared one. The server
+converts text to the connection charset, so on a `UTF8` connection a
+`WIN1252` column reports `charset: 'UTF8'`, `length: 80`, `charLength: 20`.
+`NONE` and `OCTETS` columns are never converted. On a `charset: 'NONE'`
+connection every column reports its own charset.
+
+`sqlType`, `subType`, `rawScale` and `length` are the server's describe as
+it arrived, untouched. They are there for consumers that need the exact wire
+describe, e.g. to rebuild `NUMERIC(p,s)` themselves or cross-check byte
+lengths. `typeDeclaration` and `scale` are the readable versions of the same
+data:
+
+```ts
+// select price from invoices   -- price numeric(10,2)
+// → { type: 'NUMERIC', sqlType: 580, subType: 1, rawScale: -2, scale: 2,
+//     length: 8, typeDeclaration: 'NUMERIC(?,2)' }
+```
+
+### Precision and other catalog data (`columnMetadata: 'catalog'`)
+
+The precision of a NUMERIC/DECIMAL column is not sent with the statement
+describe: `NUMERIC(10,2)` and `NUMERIC(18,2)` both arrive as a BIGINT with
+scale -2. To get it, ask for the catalog:
+
+```ts
+const { columns } = await tx.run('select price, cash, legacy from invoices', [], { columnMetadata: 'catalog' });
+// price  → { typeDeclaration: 'NUMERIC(10,2)', precision: 10, scale: 2 }
+// cash   → { typeDeclaration: 'NUMERIC(12,3)', precision: 12, domain: 'D_MONEY' }
+// legacy → { charset: 'UTF8', declaredCharset: 'WIN1252' }
+```
+
+- The driver runs **one** extra statement on `RDB$RELATION_FIELDS` /
+  `RDB$FIELDS` **in the same transaction as the query**. It starts no
+  transaction and commits nothing, and it sees the catalog as that
+  transaction sees it. Once its statement is in the statement cache, that is
+  one more round trip per call.
+- Only columns with a source table or view are looked up. A view column has
+  its own catalog row, so views work. Expressions (`price * 2`,
+  `cast(… as numeric(9,2))`) and selectable-procedure outputs keep
+  `precision: undefined`.
+- `domain` is set only for user domains (not the implicit `RDB$nnn` ones).
+- Nothing is cached between calls. The driver cannot see DDL run by other
+  connections, so a cache could go stale. If you need the metadata on every
+  call of the same query, keep the `columns` from the first call yourself.
+- Firebird 6: the describe does not say which schema a relation came from. If
+  the same relation name exists in more than one schema, the driver cannot
+  tell which row is the right one, so it leaves those columns unchanged.
+- The option has no effect on `queryStream`, which returns no `columns`.
+- `@fast-firebird/native` returns the same fields and supports the option.
+  `relationAlias` is never set there, because the OO API does not expose the
+  FROM-clause alias.
+
 `rowMode: 'array'` preserves duplicate/aliased column names positionally —
 intended for ORM adapters and grid UIs.
 

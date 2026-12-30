@@ -30,6 +30,14 @@ that MUST NOT be touched. Snapshot taken 2026-07-08: 45 containers, 48 images,
   `docker run -d --rm --name fast-firebird-test-fb6snap --tmpfs /var/lib/firebird/data:uid=0,mode=1777 -p 127.0.0.1:30509:3050 … firebirdsql/firebird@sha256:<digest>`;
   stop with `docker stop fast-firebird-test-fb6snap`
 
+- Native backend tests (`@fast-firebird/native`, experimental): project-owned
+  image `fast-firebird-native-test:fb5`, built from `docker/native-test/Dockerfile`
+  (`docker build -t fast-firebird-native-test:fb5 docker/native-test`), and
+  throwaway `--rm` containers named `fast-firebird-native-test-run-<pid>` on
+  `fast-firebird-test-net`, started by `packages/native/scripts/test-docker.sh`.
+  No ports are published, no volumes are created (the repo is mounted
+  read-only). Remove the image with `docker rmi fast-firebird-native-test:fb5`.
+
 ## Forbidden — never run
 
 - `docker system prune`, `docker container prune`, `docker volume prune`,

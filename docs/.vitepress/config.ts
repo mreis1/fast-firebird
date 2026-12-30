@@ -78,12 +78,14 @@ export default defineConfig({
             { text: 'Legacy CHARSET NONE', link: '/guide/charset-none' },
             { text: 'Firebird 6', link: '/guide/firebird6' },
             { text: 'Auth, encryption & compression', link: '/guide/security' },
+            { text: 'Diagnostics & tracing', link: '/guide/diagnostics' },
           ],
         },
         {
           text: 'Ecosystem',
           items: [
             { text: 'Drizzle ORM', link: '/guide/drizzle' },
+            { text: 'Native client library (experimental)', link: '/guide/native' },
             { text: 'Performance', link: '/guide/performance' },
           ],
         },

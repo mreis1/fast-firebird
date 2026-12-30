@@ -3,6 +3,81 @@
 Release notes for `@fast-firebird/core` and `@fast-firebird/drizzle`, which
 are versioned together. Each version is also a GitHub Release.
 
+## 0.4.0 (2026-12-30)
+
+### Added
+
+- **Diagnostics through `node:diagnostics_channel`**: tracing channels
+  `fast-firebird:query` (query, stream, prepare, prepared, batch, script),
+  `fast-firebird:connect` (attach, create, reconnect),
+  `fast-firebird:transaction` (start, commit, rollback, retaining, restart)
+  and `fast-firebird:pool:acquire` (`waitMs`), plus the plain channel
+  `fast-firebird:pool:release` (`heldMs`). Payloads carry a connection
+  descriptor (never the password), row counts and `roundTrips`. Parameters
+  only with the new connection option `diagnostics: { includeParams: true }`.
+  Zero cost without subscribers. See the diagnostics guide (OpenTelemetry
+  example included).
+- **`Pool` is generic over a connection type with an injected connector**:
+  `createPool(options, connect)` and the exported types `PoolConnector`,
+  `PoolableConnection`, `PoolTransaction`, `PoolSettings`, `PoolTarget`.
+  The default (`createPool(options)`) is unchanged and still pools
+  `Attachment`s; this is what `@fast-firebird/native` builds its pool on.
+- `BlobHandle` type (the common surface of a lazy blob handle) and a
+  `@fast-firebird/core/internal` subpath for sibling packages (not a public
+  API: no semver guarantee).
+- **Full result metadata in `QueryResult.columns`**: every `ColumnInfo` now
+  also has `typeDeclaration` (`VARCHAR(50)`, `CHAR(10)`, `NUMERIC(?,2)`,
+  `DECFLOAT(34)`, `BLOB SUB_TYPE BINARY`, …), the raw wire describe exactly
+  as the server sent it — `sqlType` (the numeric type code without the
+  nullable bit, e.g. `580`), `subType`, `rawScale` (e.g. `-2` for
+  `NUMERIC(9,2)`; the charset id for a text blob) and `length` (bytes on the
+  wire) — for consumers that need the exact describe, e.g. to rebuild
+  `NUMERIC(p,s)` or cross-check byte lengths; plus `scale` (SQL sign: `2` for
+  `NUMERIC(9,2)`), `precision` (DECFLOAT), `charset`
+  (the charset the value arrives in), `charLength`, `alias`, `owner` and
+  `relationAlias`. They come from the prepare describe: no extra round trip.
+  `type` is unchanged. Also in `@fast-firebird/native`, which never sets
+  `relationAlias`.
+- **`columnMetadata: 'catalog'`** query option: reads `RDB$RELATION_FIELDS` /
+  `RDB$FIELDS` in the query's own transaction (no new transaction, no commit)
+  to add NUMERIC/DECIMAL `precision` (so `typeDeclaration` becomes `NUMERIC(10,2)`),
+  `domain` and `declaredCharset` to columns that come from a table or view.
+  Costs one extra statement per call; nothing is cached. Works with
+  `@fast-firebird/native` too.
+- **`noDBTriggers` connection option**: attach without firing database-level
+  triggers (`isc_dpb_no_db_triggers`, as `isql -nodbtriggers` /
+  `gbak -nodbtriggers`): ON CONNECT / ON DISCONNECT, ON TRANSACTION START /
+  COMMIT / ROLLBACK and DDL triggers are skipped; table triggers still fire.
+  For reading a database copy exactly as it is, or recovering from a broken
+  ON CONNECT trigger. Applies to pool connections and `reconnect()`; default
+  `false` leaves the attach packet unchanged. **Needs a permission**:
+  Firebird 3 — SYSDBA, the database owner or the `RDB$ADMIN` role (used on
+  connect); Firebird 4+ — the `IGNORE_DB_TRIGGERS` system privilege
+  (`RDB$ADMIN` has it, a custom role can be given it). Without it the server
+  rejects the connection (`isc_adm_task_denied`, SQLSTATE 28000). Also in
+  `@fast-firebird/native`.
+
+### Changed
+
+- **Pool liveness checks are now bounded: `validateTimeoutMs`, default
+  5000 ms.** The ping on acquire (`validateOnAcquire`) and the
+  `ALTER SESSION RESET` on release (`resetOnRelease`) used to wait without a
+  limit, so a half-open idle connection (server gone, NAT entry dropped, no
+  RST) hung `acquire()` until `socketTimeoutMs`, i.e. forever by default. A
+  check that does not answer in time now drops the connection hard
+  (socket closed, no detach round trip) and `acquire()` moves on to the next
+  idle connection or opens a new one. A late answer never lends that
+  connection. `validateTimeoutMs: 0` restores the unbounded wait. The
+  `fast-firebird:pool:acquire` trace context gains `validateTimeouts`.
+- New `Attachment.destroy()`: closes the socket immediately, without a
+  detach and without waiting for the operation on the wire. The pool uses it
+  through the new optional `PoolableConnection.destroy()`.
+- `@fast-firebird/native`: `NativeAttachment.destroy()` can only abandon the
+  connection, because fbclient's ping cannot be cancelled: the detach runs
+  in the background once the blocked call returns, and the native handle and
+  a libuv worker thread stay busy until then. See the native guide, "Known
+  limitations".
+
 ## 0.3.0 (2026-12-21)
 
 Correctness fixes found while reviewing node-firebird's recent history, exact
