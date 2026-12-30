@@ -1,6 +1,6 @@
 # Decision: raw describe fields in `ColumnInfo`
 
-Status: **decided, 2026-12-30.** Option 1. Implementation in progress (DevMux point "ColumnInfo raw describe").
+Status: **decided and implemented, 2026-12-30.** Option 1 (DM-27).
 
 Interactive comparison of the options: [`columninfo-raw-describe-simulator.html`](./columninfo-raw-describe-simulator.html)
 (open it in a browser; pick a column or edit the XSQLVAR numbers).
@@ -54,5 +54,5 @@ Zero extra round trips: everything comes from the describe the driver already pa
 
 | Item | Decision |
 | --- | --- |
-| `noDBTriggers` connection option (`isc_dpb_no_db_triggers`) | Accepted. Needs SYSDBA / owner / RDB$ADMIN on FB3, the `IGNORE_DB_TRIGGERS` system privilege on FB4+ (RDB$ADMIN has it); documented in code and docs |
+| `noDBTriggers` connection option (`isc_dpb_no_db_triggers`) | Accepted and implemented. Needs SYSDBA, the database owner, or a user connecting WITH role RDB$ADMIN (merely granted is not enough) on FB3; the `IGNORE_DB_TRIGGERS` system privilege on FB4+ (RDB$ADMIN has it, a custom role can be given it). Refusal: `isc_adm_task_denied` (335544788), SQLSTATE 28000. Verified on FB3–6 |
 | Pool `validateTimeoutMs` | Accepted, default 5 s (an unbounded wait is a bug); `0` opts out. `@fast-firebird/native` can only abandon a stuck fbclient ping; limitation documented and tracked in a GitHub issue |
