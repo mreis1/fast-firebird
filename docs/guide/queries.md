@@ -101,11 +101,13 @@ statement.
 | `name` | Row key (alias, else field; case per `lowercaseKeys`) |
 | `field`, `relation`, `alias`, `owner`, `relationAlias` | Source column, table/view, query alias, relation owner, FROM-clause alias (`from invoices i` gives `'I'`). Expressions have no `relation` |
 | `type` | Short type name, unchanged since 0.1: `VARCHAR`, `NUMERIC`, `BLOB SUB_TYPE TEXT`, … |
-| `sqlType` | Full type text: `VARCHAR(50)`, `CHAR(10)`, `NUMERIC(?,2)`, `NUMERIC(10,2)`, `DECFLOAT(34)`, `BLOB SUB_TYPE BINARY`, `TIMESTAMP WITH TIME ZONE` |
+| `typeDeclaration` | Full type text: `VARCHAR(50)`, `CHAR(10)`, `NUMERIC(?,2)`, `NUMERIC(10,2)`, `DECFLOAT(34)`, `BLOB SUB_TYPE BINARY`, `TIMESTAMP WITH TIME ZONE` |
+| `sqlType` | Raw Firebird type code (`sqltype`) **without the nullable bit** (that is `nullable`): 448 VARCHAR, 452 CHAR, 500 SMALLINT, 496 INTEGER, 580 BIGINT and NUMERIC/DECIMAL stored as INT64, 32752 INT128, 482 FLOAT, 480 DOUBLE PRECISION, 570 DATE, 560 TIME, 510 TIMESTAMP, 520 BLOB, 32764 BOOLEAN |
 | `length` | Bytes on the wire (`sqllen`): characters × bytes per char for text, 8 for a BIGINT |
 | `subType` | Raw Firebird sub-type (blob sub-type, NUMERIC=1 / DECIMAL=2, charset word for text) |
-| `scale` | Digits after the decimal point, **SQL sign (≥ 0)**: `NUMERIC(9,2)` gives `2`. Set only for SMALLINT/INTEGER/BIGINT/INT128/NUMERIC/DECIMAL. Firebird stores it negated (`-2`); the raw value is in `PreparedStatement.outputs[i].scale` |
-| `precision` | DECFLOAT: 16 / 34. NUMERIC/DECIMAL: only with `columnMetadata: 'catalog'`, else `undefined` (and `?` in `sqlType`) |
+| `scale` | Digits after the decimal point, **SQL sign (≥ 0)**: `NUMERIC(9,2)` gives `2`. Set only for SMALLINT/INTEGER/BIGINT/INT128/NUMERIC/DECIMAL |
+| `rawScale` | The scale **exactly as the server sent it** (`sqlscale`), always present, never corrected: `-2` for `NUMERIC(9,2)`, `0` for an INTEGER, the charset id for a BLOB SUB_TYPE TEXT |
+| `precision` | DECFLOAT: 16 / 34. NUMERIC/DECIMAL: only with `columnMetadata: 'catalog'`, else `undefined` (and `?` in `typeDeclaration`) |
 | `charset` | CHAR/VARCHAR/text blob: the charset the value **arrives in** (see below) |
 | `charLength` | CHAR/VARCHAR length in characters |
 | `domain`, `declaredCharset` | `columnMetadata: 'catalog'` only (see below) |
@@ -116,6 +118,18 @@ converts text to the connection charset, so on a `UTF8` connection a
 `NONE` and `OCTETS` columns are never converted. On a `charset: 'NONE'`
 connection every column reports its own charset.
 
+`sqlType`, `subType`, `rawScale` and `length` are the server's describe as
+it arrived, untouched. They are there for consumers that need the exact wire
+describe, e.g. to rebuild `NUMERIC(p,s)` themselves or cross-check byte
+lengths. `typeDeclaration` and `scale` are the readable versions of the same
+data:
+
+```ts
+// select price from invoices   -- price numeric(10,2)
+// → { type: 'NUMERIC', sqlType: 580, subType: 1, rawScale: -2, scale: 2,
+//     length: 8, typeDeclaration: 'NUMERIC(?,2)' }
+```
+
 ### Precision and other catalog data (`columnMetadata: 'catalog'`)
 
 The precision of a NUMERIC/DECIMAL column is not sent with the statement
@@ -124,8 +138,8 @@ scale -2. To get it, ask for the catalog:
 
 ```ts
 const { columns } = await tx.run('select price, cash, legacy from invoices', [], { columnMetadata: 'catalog' });
-// price  → { sqlType: 'NUMERIC(10,2)', precision: 10, scale: 2 }
-// cash   → { sqlType: 'NUMERIC(12,3)', precision: 12, domain: 'D_MONEY' }
+// price  → { typeDeclaration: 'NUMERIC(10,2)', precision: 10, scale: 2 }
+// cash   → { typeDeclaration: 'NUMERIC(12,3)', precision: 12, domain: 'D_MONEY' }
 // legacy → { charset: 'UTF8', declaredCharset: 'WIN1252' }
 ```
 

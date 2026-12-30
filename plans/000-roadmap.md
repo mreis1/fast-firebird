@@ -616,8 +616,10 @@ green CI on main, THEN tag + GitHub Release (publish.yml).
 
 ## Status 2026-12-22 — DM-26 full result metadata
 
-`QueryResult.columns` now carries the whole statement describe: `sqlType`
-(full text, e.g. `VARCHAR(50)`, `NUMERIC(?,2)`), `length`, `subType`, `scale`
+`QueryResult.columns` now carries the whole statement describe:
+`typeDeclaration` (full text, e.g. `VARCHAR(50)`, `NUMERIC(?,2)`), the raw
+describe untouched (`sqlType` = numeric sqltype code without the nullable
+bit, `subType`, `rawScale` = sqlscale as sent, `length`), `scale`
 (SQL sign, >= 0, exact numerics only), `precision` (DECFLOAT), `charset`
 (wire charset: text is transliterated to the connection charset, text blobs
 too; NONE/OCTETS never), `charLength`, `alias`, `owner`, `relationAlias`.
@@ -637,6 +639,14 @@ matching rows in two schemas is left untouched (the describe has no schema:
 unknown describe items with isc_info_error, so adding it needs a
 protocol-gated describe — open follow-up). Verified on FB3/4/5/6: no extra
 transaction (next transaction id), exactly +1 round trip warm.
+
+Follow-up decision (before release): the first cut put the declaration text
+in `sqlType` and only a corrected (positive) scale on `ColumnInfo`, which
+loses the exact wire describe. Chosen shape: `sqlType` is the numeric
+sqltype code (nullable bit clear; `nullable` carries it), the text moved to
+`typeDeclaration`, `scale` stays SQL-style, and `rawScale` (sqlscale as sent,
+always present) is added. Both fields were unreleased, so no released API
+changes. Native reports the same code and rawScale from getType/getScale.
 
 Open: selectable-procedure outputs (RDB$PROCEDURE_PARAMETERS) are not looked
 up; FB6 schema in the describe (item 33) gated on protocol >= 20.
