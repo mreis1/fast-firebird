@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ColumnInfo raw describe: sqlType / scale decision simulator</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --fg:#1d2330; --mut:#6b7385; --bd:#dfe3ea;
+          --ok:#13803d; --okbg:#e6f6ec; --bad:#b42318; --badbg:#fdecea; --new:#1f5fbf; --newbg:#e8f0fd; --warn:#9a6700; --warnbg:#fff6db; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171d; --card:#1c2029; --fg:#e4e8f0; --mut:#8d96a8; --bd:#2c3240;
+            --ok:#5bd38a; --okbg:#183324; --bad:#ff7b72; --badbg:#3a1d1d; --new:#7fb0ff; --newbg:#1b2a44; --warn:#e3b341; --warnbg:#3a2f12; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 24px; border-bottom:1px solid var(--bd); }
+  header h1 { margin:0 0 4px; font-size:18px; }
+  header p { margin:0; color:var(--mut); }
+  .wrap { display:grid; grid-template-columns:290px 1fr; gap:16px; padding:16px 24px; }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:12px 14px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--mut); margin:0 0 8px; }
+  .presets button { display:block; width:100%; text-align:left; background:none; border:1px solid transparent; color:var(--fg);
+                    padding:5px 8px; border-radius:6px; cursor:pointer; font:12.5px ui-monospace,Menlo,monospace; }
+  .presets button:hover { border-color:var(--bd); }
+  .presets button.on { background:var(--newbg); border-color:var(--new); }
+  .presets .grp { font-size:11px; color:var(--mut); margin:10px 0 2px; text-transform:uppercase; }
+  label.row { display:flex; justify-content:space-between; align-items:center; gap:8px; margin:5px 0; font-size:13px; }
+  input[type=number], select { width:110px; padding:3px 6px; background:var(--bg); color:var(--fg); border:1px solid var(--bd); border-radius:5px; font:12.5px ui-monospace,Menlo,monospace; }
+  .wire { display:grid; grid-template-columns:repeat(5,1fr); gap:8px; }
+  .wire div { background:var(--bg); border-radius:8px; padding:8px; text-align:center; }
+  .wire b { display:block; font:600 18px ui-monospace,Menlo,monospace; }
+  .wire small { color:var(--mut); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(270px,1fr)); gap:12px; margin-top:12px; }
+  table { width:100%; border-collapse:collapse; font:12.5px ui-monospace,Menlo,monospace; }
+  td { padding:2px 4px; vertical-align:top; border-bottom:1px dashed var(--bd); word-break:break-word; }
+  td:first-child { color:var(--mut); white-space:nowrap; width:1%; padding-right:10px; }
+  tr.new td { background:var(--newbg); } tr.new td:first-child { color:var(--new); }
+  tr.bad td { background:var(--badbg); } tr.bad td:first-child { color:var(--bad); }
+  tr.warn td { background:var(--warnbg); } tr.warn td:first-child { color:var(--warn); }
+  .tag { font:11px system-ui; padding:1px 6px; border-radius:10px; margin-left:6px; vertical-align:1px; }
+  .tag.ok { background:var(--okbg); color:var(--ok); } .tag.bad { background:var(--badbg); color:var(--bad); }
+  .note { color:var(--mut); font-size:12px; margin-top:8px; }
+  .check { margin-top:10px; padding-top:8px; border-top:1px solid var(--bd); font:12px ui-monospace,Menlo,monospace; }
+  .check div { margin:2px 0; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  .legend span { display:inline-block; padding:1px 8px; border-radius:4px; margin-right:6px; font-size:12px; }
+  code { font:12.5px ui-monospace,Menlo,monospace; }
+  .decision { margin:12px 24px 0; padding:10px 14px; border-radius:10px; background:var(--okbg); color:var(--fg); border:1px solid var(--ok); }
+  .tag.chosen { background:var(--ok); color:var(--card); font-weight:600; }
+  .card.chosen { border:2px solid var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <h1>ColumnInfo: what the server describes, what the branch returned, and the 3 options</h1>
+  <p>Pick a column (or edit the 4 XSQLVAR numbers). Each panel shows the resulting <code>ColumnInfo</code> and whether a consumer that needs the exact wire describe gets the 4 numbers back.
+     Connection charset assumed: <b>UTF8</b>.</p>
+</header>
+
+<div class="decision"><b>Decision (2026-12-30): Option 1.</b> <code>sqlType</code> is the XSQLVAR type code without the nullable bit,
+  the declaration text moves to <code>typeDeclaration</code>, and <code>rawScale</code> carries the scale exactly as described; <code>scale</code> stays positive (SQL style).
+  Rationale: Firebird's own naming, the friendly fields stay friendly, and only one extra property (<code>rawScale</code>) is needed to get every wire number back.
+  Record: <code>plans/decisions/columninfo-raw-describe.md</code>.</div>
+<div class="wrap">
+  <div>
+    <div class="card presets" id="presets"><h2>Sample columns</h2></div>
+    <div class="card" style="margin-top:12px">
+      <h2>XSQLVAR (editable)</h2>
+      <label class="row">sqltype <select id="f-type"></select></label>
+      <label class="row">sqlsubtype <input id="f-sub" type="number"></label>
+      <label class="row">sqlscale <input id="f-scale" type="number"></label>
+      <label class="row">sqllen <input id="f-len" type="number"></label>
+      <label class="row">nullable <input id="f-null" type="checkbox"></label>
+      <p class="note">Text: subtype = charset id (low byte) + collation (next byte). Text blob: scale = charset id.</p>
+    </div>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2>On the wire: what the server describes <span id="decl" style="text-transform:none;color:var(--fg);font-weight:600"></span></h2>
+      <div class="wire" id="wire"></div>
+      <p class="note" id="wirenote"></p>
+    </div>
+    <p class="legend note" style="margin:10px 0 0">
+      <span style="background:var(--newbg);color:var(--new)">field new since 0.3.0</span>
+      <span style="background:var(--badbg);color:var(--bad)">breaks the requested contract</span>
+      <span style="background:var(--warnbg);color:var(--warn)">transformed (not the wire value)</span>
+    </p>
+    <div class="grid" id="panels"></div>
+  </div>
+</div>
+
+<script>
+const T = { TEXT:452, VARYING:448, SHORT:500, LONG:496, FLOAT:482, DOUBLE:480, TIMESTAMP:510, BLOB:520,
+            TIME:560, DATE:570, INT64:580, INT128:32752, TIMESTAMP_TZ:32754, TIME_TZ:32756, DEC16:32760, DEC34:32762, BOOLEAN:32764 };
+const TYPE_NAMES = { 452:'CHAR',448:'VARCHAR',500:'SMALLINT',496:'INTEGER',482:'FLOAT',480:'DOUBLE PRECISION',510:'TIMESTAMP',520:'BLOB',
+  560:'TIME',570:'DATE',580:'BIGINT',32752:'INT128',32754:'TIMESTAMP WITH TIME ZONE',32756:'TIME WITH TIME ZONE',32760:'DECFLOAT(16)',32762:'DECFLOAT(34)',32764:'BOOLEAN' };
+const CHARSETS = { 0:['NONE',1], 1:['OCTETS',1], 2:['ASCII',1], 4:['UTF8',4], 21:['ISO8859_1',1], 53:['WIN1252',1] };
+const isInt = t => [T.SHORT,T.LONG,T.INT64,T.INT128].includes(t);
+
+// Columns: [group, declaration, field, relation, type, subType, scale, length, nullable, note]
+const PRESETS = [
+  ['Integers', 'ID INTEGER NOT NULL', 'ID','T', T.LONG,0,0,4,false],
+  ['Integers', 'QTD SMALLINT', 'QTD','T', T.SHORT,0,0,2,true],
+  ['Integers', 'TOTAL BIGINT', 'TOTAL','T', T.INT64,0,0,8,true],
+  ['Exact numerics', 'PEQ NUMERIC(4,2)', 'PEQ','T', T.SHORT,1,-2,2,true],
+  ['Exact numerics', 'PRECO NUMERIC(9,2)', 'PRECO','T', T.LONG,1,-2,4,true],
+  ['Exact numerics', 'VALOR NUMERIC(18,2)', 'VALOR','T', T.INT64,1,-2,8,true],
+  ['Exact numerics', 'TAXA DECIMAL(18,4)', 'TAXA','T', T.INT64,2,-4,8,true],
+  ['Exact numerics', 'COD NUMERIC(18,0)', 'COD','T', T.INT64,1,0,8,true, 'Scale 0: the legacy "type" says BIGINT; only subType tells it apart from a real BIGINT.'],
+  ['Exact numerics', 'BIG NUMERIC(38,2)  (FB4+)', 'BIG','T', T.INT128,1,-2,16,true],
+  ['Exact numerics', 'SUM(VALOR * 1.0)  (expression)', undefined,undefined, T.INT64,0,-3,8,true, 'Expression: subType 0 with a negative scale (illustrative; to confirm on a real FB3).'],
+  ['Other', 'F FLOAT', 'F','T', T.FLOAT,0,0,4,true],
+  ['Other', 'D DOUBLE PRECISION', 'D','T', T.DOUBLE,0,0,8,true],
+  ['Other', 'DT DATE', 'DT','T', T.DATE,0,0,4,true],
+  ['Other', 'HR TIME', 'HR','T', T.TIME,0,0,4,true],
+  ['Other', 'TS TIMESTAMP', 'TS','T', T.TIMESTAMP,0,0,8,true],
+  ['Other', 'ATIVO BOOLEAN', 'ATIVO','T', T.BOOLEAN,0,0,1,true],
+  ['Text', 'NOME VARCHAR(50) UTF8', 'NOME','T', T.VARYING,4,0,200,true],
+  ['Text', 'CODIGO CHAR(10) WIN1252', 'CODIGO','T', T.TEXT,4,0,40,true, 'WIN1252 column on a UTF8 connection: the server transliterates, the wire says UTF8 (id 4) and 10×4 bytes.'],
+  ['Text', 'HASH CHAR(16) OCTETS', 'HASH','T', T.TEXT,1,0,16,true],
+  ['Text', 'MEMO VARCHAR(100) NONE', 'MEMO','T', T.VARYING,0,0,100,true],
+  ['Blobs', 'FOTO BLOB SUB_TYPE 0', 'FOTO','T', T.BLOB,0,0,8,true],
+  ['Blobs', 'NOTAS BLOB SUB_TYPE TEXT UTF8', 'NOTAS','T', T.BLOB,1,4,8,true, 'Text blob: the charset id (4) travels in scale. The pre-decision branch did not expose it in "scale" (undefined).'],
+];
+
+// ── the branch logic (copied from packages/core/src/api/column-info.ts) ──
+function typeName(d){ if (d.scale<0 && isInt(d.type)) return d.subType===2?'DECIMAL':'NUMERIC';
+  if (d.type===T.BLOB && d.subType===1) return 'BLOB SUB_TYPE TEXT'; return TYPE_NAMES[d.type] ?? `SQL_TYPE_${d.type}`; }
+const isExact = d => isInt(d.type) && (d.scale<0 || d.subType===1 || d.subType===2);
+function charsetId(d){ if (d.type===T.TEXT||d.type===T.VARYING) return d.subType & 0xff; if (d.type===T.BLOB&&d.subType===1) return d.scale & 0xff; }
+function renderSqlType(d, charLen){
+  if (isExact(d)) return `${d.subType===2?'DECIMAL':'NUMERIC'}(?,${-d.scale})`;
+  if (d.type===T.TEXT) return `CHAR(${charLen ?? '?'})`;
+  if (d.type===T.VARYING) return `VARCHAR(${charLen ?? '?'})`;
+  if (d.type===T.BLOB) return d.subType===1?'BLOB SUB_TYPE TEXT':d.subType===0?'BLOB SUB_TYPE BINARY':`BLOB SUB_TYPE ${d.subType}`;
+  return TYPE_NAMES[d.type] ?? `SQL_TYPE_${d.type}`;
+}
+function branch(d){
+  const isText = d.type===T.TEXT||d.type===T.VARYING;
+  const cid = charsetId(d); let charset, charLength;
+  if (cid!==undefined){ const cs = CHARSETS[cid] ?? [`CHARSET_${cid}`,1]; charset = cs[0]; if (isText) charLength = Math.floor(d.length/cs[1]); }
+  return { name:d.name, field:d.field, relation:d.relation, type:typeName(d), nullable:d.nullable,
+    sqlType: renderSqlType(d, charLength), length:d.length, subType:d.subType,
+    scale: isInt(d.type) ? (d.scale===0?0:-d.scale) : undefined,
+    precision: d.type===T.DEC16?16:d.type===T.DEC34?34:undefined, charset, charLength };
+}
+const legacy = d => ({ name:d.name, field:d.field, relation:d.relation, type:typeName(d), nullable:d.nullable });
+
+// ── the three options ──
+function opt1(d){ const b = branch(d); const { sqlType, ...rest } = b;
+  return { name:b.name, field:b.field, relation:b.relation, type:b.type, nullable:b.nullable,
+           sqlType:d.type, typeDeclaration:sqlType, length:b.length, subType:b.subType, scale:b.scale, rawScale:d.scale,
+           precision:b.precision, charset:b.charset, charLength:b.charLength }; }
+function opt2(d){ const b = branch(d); return { ...b, sqlTypeCode:d.type, rawScale:d.scale }; }
+function opt3(d){ const b = branch(d); return { ...b, raw:{ sqlType:d.type, subType:d.subType, scale:d.scale, length:d.length } }; }
+
+// What the consumer's reader would read in each shape, to get the 4 wire numbers back.
+const READERS = {
+  legacy: { sqlType:c=>c.sqlType, subType:c=>c.subType, scale:c=>c.scale, length:c=>c.length, src:'c.sqlType, c.subType, c.scale, c.length' },
+  branch: { sqlType:c=>c.sqlType, subType:c=>c.subType, scale:c=>c.scale, length:c=>c.length, src:'c.sqlType, c.subType, c.scale, c.length' },
+  opt1:   { sqlType:c=>c.sqlType, subType:c=>c.subType, scale:c=>c.rawScale, length:c=>c.length, src:'c.sqlType, c.subType, c.rawScale, c.length' },
+  opt2:   { sqlType:c=>c.sqlTypeCode, subType:c=>c.subType, scale:c=>c.rawScale, length:c=>c.length, src:'c.sqlTypeCode, c.subType, c.rawScale, c.length' },
+  opt3:   { sqlType:c=>c.raw.sqlType, subType:c=>c.raw.subType, scale:c=>c.raw.scale, length:c=>c.raw.length, src:'c.raw.sqlType, c.raw.subType, c.raw.scale, c.raw.length' },
+};
+
+const PANELS = [
+  ['legacy','0.3.0 (published)', 'Only name, readable type and nullable: NUMERIC(18,2) and NUMERIC(9,2) both read "NUMERIC".'],
+  ['branch','Before the decision (DM-26, unreleased)', '"sqlType" existed but as TEXT; "scale" is positive and only on integers.'],
+  ['opt1','Option 1', 'sqlType becomes the number (Firebird naming); the text moves to typeDeclaration; rawScale is added next to the positive scale.'],
+  ['opt2','Option 2', 'Nothing renamed; sqlTypeCode and rawScale are added. Consumers read different names.'],
+  ['opt3','Option 3', 'A raw block with the XSQLVAR as-is; subType and length are duplicated.'],
+];
+const LEGACY_KEYS = new Set(['name','field','relation','type','nullable']);
+const TRANSFORMED = { branch:['scale'], opt1:['scale'], opt2:['scale'], opt3:['scale'] };
+
+let cur = 0;
+const $ = id => document.getElementById(id);
+const fmt = v => v===undefined ? '<span style="color:var(--mut)">undefined</span>' : typeof v==='string' ? JSON.stringify(v) : typeof v==='object' ? JSON.stringify(v) : String(v);
+
+function readState(){
+  return { type:+$('f-type').value, subType:+$('f-sub').value, scale:+$('f-scale').value, length:+$('f-len').value, nullable:$('f-null').checked };
+}
+function render(){
+  const p = PRESETS[cur] ?? [];
+  const w = readState();
+  const d = { ...w, name: p[2] ?? 'SUM', field: p[2], relation: p[3] };
+  $('decl').textContent = cur>=0 ? '· ' + p[1] : '· (edited by hand)';
+  const wireType = d.type | (d.nullable?1:0);
+  $('wire').innerHTML = [
+    ['sqltype (wire)', wireType, d.nullable?`${d.type} | 1 (nullable bit)`:`${d.type}, NOT NULL`],
+    ['sqltype without bit', d.type, TYPE_NAMES[d.type] ?? '?'],
+    ['sqlsubtype', d.subType, (d.type===T.TEXT||d.type===T.VARYING)?`charset ${d.subType&0xff}, collation ${d.subType>>8}`:''],
+    ['sqlscale', d.scale, d.type===T.BLOB&&d.subType===1?'= charset id':isInt(d.type)&&d.scale<0?`${-d.scale} decimal places`:''],
+    ['sqllen', d.length, 'bytes on the wire'],
+  ].map(([k,v,s])=>`<div><small>${k}</small><b>${v}</b><small>${s}</small></div>`).join('');
+  $('wirenote').textContent = (cur>=0 && p[9]) || '';
+
+  const want = { sqlType:d.type, subType:d.subType, scale:d.scale, length:d.length };
+  const shapes = { legacy:legacy(d), branch:branch(d), opt1:opt1(d), opt2:opt2(d), opt3:opt3(d) };
+  $('panels').innerHTML = PANELS.map(([k,title,desc])=>{
+    const c = shapes[k], r = READERS[k];
+    const got = {}; let allOk = true; const lines = [];
+    for (const f of ['sqlType','subType','scale','length']) {
+      let v; try { v = r[f](c); } catch { v = undefined; }
+      const ok = v === want[f]; allOk &&= ok; got[f] = { v, ok };
+      lines.push(`<div class="${ok?'ok':'bad'}">${ok?'✔':'✘'} ${f}: reads ${fmt(v)}${ok?'':` · wire ${want[f]}`}</div>`);
+    }
+    const badKeys = new Set(Object.entries(got).filter(([,x])=>!x.ok).map(([f])=>f));
+    const rows = Object.entries(c).filter(([key,v])=>v!==undefined || key==='scale').map(([key,v])=>{
+      let cls = LEGACY_KEYS.has(key) || k==='legacy' ? '' : 'new';
+      if (k==='branch' && badKeys.has(key)) cls = 'bad';
+      else if ((TRANSFORMED[k]||[]).includes(key) && v!==d.scale) cls = 'warn';
+      return `<tr class="${cls}"><td>${key}</td><td>${fmt(v)}</td></tr>`;
+    }).join('');
+    return `<div class="card${k==='opt1'?' chosen':''}"><h2 style="text-transform:none;font-size:14px;color:var(--fg)">${title}${k==='opt1'?'<span class="tag chosen">✔ DECIDED</span>':''}
+        <span class="tag ${allOk?'ok':'bad'}">${allOk?'contract met':'contract broken'}</span></h2>
+      <table>${rows}</table>
+      <div class="check"><div style="color:var(--mut)">consumer reads: ${r.src}</div>${lines.join('')}</div>
+      <p class="note">${desc}</p></div>`;
+  }).join('');
+}
+function load(i){
+  cur = i; const p = PRESETS[i];
+  $('f-type').value = p[4]; $('f-sub').value = p[5]; $('f-scale').value = p[6]; $('f-len').value = p[7]; $('f-null').checked = p[8];
+  document.querySelectorAll('.presets button').forEach((b,j)=>b.classList.toggle('on', j===i));
+  render();
+}
+// build UI
+$('f-type').innerHTML = Object.entries(TYPE_NAMES).map(([v,n])=>`<option value="${v}">${v} ${n}</option>`).join('');
+let lastGrp = '';
+PRESETS.forEach((p,i)=>{
+  if (p[0]!==lastGrp){ lastGrp = p[0]; $('presets').insertAdjacentHTML('beforeend', `<div class="grp">${p[0]}</div>`); }
+  const b = document.createElement('button'); b.textContent = p[1]; b.onclick = ()=>load(i); $('presets').appendChild(b);
+});
+['f-type','f-sub','f-scale','f-len','f-null'].forEach(id=>$(id).addEventListener('input', ()=>{
+  cur = -1; document.querySelectorAll('.presets button').forEach(b=>b.classList.remove('on')); render(); }));
+load(5);
+</script>
+</body>
+</html>
