@@ -87,6 +87,52 @@ const delphi = await connect({
 
 See [Legacy CHARSET NONE](./charset-none) for the full transcoding toolkit.
 
+## Attaching without database triggers (`noDBTriggers`)
+
+`noDBTriggers: true` attaches without running the database's **database-level
+triggers**. It sends `isc_dpb_no_db_triggers`, the same item as
+`isql -nodbtriggers` and `gbak -nodbtriggers`. Use it to:
+
+- read a database copy exactly as it is (comparison or audit tools), without
+  ON CONNECT logic writing rows or changing context variables;
+- get back into a database whose ON CONNECT trigger is broken and refuses
+  every connection.
+
+```ts
+const db = await connect({ host, database, user: 'SYSDBA', password, noDBTriggers: true });
+```
+
+| Trigger kind | With `noDBTriggers: true` |
+| --- | --- |
+| `ON CONNECT` / `ON DISCONNECT` | skipped |
+| `ON TRANSACTION START` / `COMMIT` / `ROLLBACK` | skipped |
+| DDL triggers (`BEFORE` / `AFTER ANY DDL STATEMENT`, FB3+) | skipped |
+| Table triggers (`BEFORE INSERT` on a table, …) | **still fire** |
+
+It applies to every connection a pool opens and survives `reconnect()`.
+Default `false`: without it the attach packet is exactly as before.
+
+::: warning Permission required
+Not every user may skip database triggers. A user without the right is
+**rejected** at connect time: the server never silently attaches with the
+triggers on. The error is a `FirebirdError` with `gdsCode` 335544788
+(`isc_adm_task_denied`) and SQLSTATE `28000`: "Unable to perform operation",
+plus "System privilege IGNORE_DB_TRIGGERS is missing" on Firebird 4+.
+
+- **Firebird 3**: SYSDBA, the database owner, or a user connected with the
+  `RDB$ADMIN` role (`role: 'RDB$ADMIN'`; having it granted is not enough, the
+  connection must use it).
+- **Firebird 4+**: the `IGNORE_DB_TRIGGERS` system privilege. SYSDBA, the owner
+  and `RDB$ADMIN` have it; a custom role can be given it:
+
+  ```sql
+  create role trigger_free set system privileges to IGNORE_DB_TRIGGERS;
+  grant trigger_free to auditor;
+  ```
+
+  then connect with `user: 'AUDITOR', role: 'TRIGGER_FREE'`.
+:::
+
 ## Creating a database
 
 ```ts
