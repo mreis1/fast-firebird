@@ -114,6 +114,11 @@ export interface PoolAcquireTraceContext {
   waitMs?: number;
   /** Pool counters right after the checkout. */
   stats?: PoolStats;
+  /**
+   * Idle connections this acquire dropped because their ping did not answer
+   * within `validateTimeoutMs` (presumed half-open). Absent when none.
+   */
+  validateTimeouts?: number;
   result?: unknown;
   error?: unknown;
 }

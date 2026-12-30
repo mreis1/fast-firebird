@@ -26,6 +26,16 @@ export interface PoolableConnection {
   readonly isAlive: boolean;
   /** Liveness round trip, used by `validateOnAcquire`. */
   ping(): Promise<void>;
+  /**
+   * Drop the connection NOW, without waiting for the operation in flight
+   * (synchronous, idempotent, must not throw). The pool calls it when a
+   * liveness check (`ping` on acquire, `resetSession` on release) does not
+   * answer within `validateTimeoutMs`: a graceful `disconnect()` would queue
+   * behind that unanswered request. Core's `Attachment` closes its socket;
+   * native's `NativeAttachment` can only abandon (see its `destroy`).
+   * Absent: the pool falls back to a background `disconnect()`.
+   */
+  destroy?(): void;
   /** `timeoutMs` comes from `pool.close({ timeoutMs })`; an implementation may ignore it. */
   disconnect(options?: { timeoutMs?: number }): Promise<void>;
   /** Free every cached prepared statement now (`statementCache: 'clear-on-release'`, `pool.clearStatementCaches()`). */
@@ -90,6 +100,29 @@ export interface PoolSettings {
   /** op_ping each connection on acquire; discard & replace if it fails. Default true. */
   validateOnAcquire?: boolean;
   /**
+   * Upper bound on a pool liveness check: the ping on acquire
+   * (`validateOnAcquire`) and the session reset on release
+   * (`resetOnRelease`). A connection that has not answered in time is
+   * treated as dead — typically a half-open TCP connection (server gone, NAT
+   * entry dropped, no RST), whose requests would otherwise wait until
+   * `socketTimeoutMs` (default: forever). It is dropped at once with its
+   * `destroy()` and never lent; `acquire()` moves on to the next idle
+   * connection or opens a new one (subject to `max` and `acquireTimeoutMs`).
+   * `0` = no limit. Default 5000ms.
+   *
+   * With `resetOnRelease` the bound covers the whole `ALTER SESSION RESET`,
+   * including the database's ON DISCONNECT / ON CONNECT triggers: raise it
+   * if those triggers legitimately take longer.
+   *
+   * `@fast-firebird/native`: the client library's ping cannot be cancelled,
+   * so a timed-out connection is ABANDONED rather than closed — the pool
+   * stops waiting and never lends it, but the blocked fbclient call keeps
+   * its native handle and a libuv worker thread busy until the OS gives up
+   * on the TCP connection; the detach runs (in the background) only after
+   * that. See the native guide, "Known limitations".
+   */
+  validateTimeoutMs?: number;
+  /**
    * Skip that ping when the connection came back to the pool less than this
    * many ms ago: a connection in steady use was just proven alive by its last
    * operation, so busy pools save one round trip per checkout. A connection
@@ -149,6 +182,43 @@ interface IdleEntry<C> {
   since: number;
 }
 
+/**
+ * Settle with `true` if `work` resolves within `ms`, `false` once `ms`
+ * elapses first; reject if `work` rejects in time. A late settlement of
+ * `work` is absorbed (no unhandled rejection). `ms <= 0`: no bound. The
+ * timer is unref'd and cleared on the normal path.
+ */
+function settleWithin(work: Promise<void>, ms: number): Promise<boolean> {
+  if (ms <= 0) return work.then(() => true);
+  return new Promise<boolean>((resolve, reject) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    timer.unref?.();
+    work.then(
+      () => {
+        clearTimeout(timer);
+        resolve(true);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+/** Drop a connection without waiting for its pending request (see `PoolableConnection.destroy`). */
+function destroyConnection(conn: PoolableConnection): void {
+  if (typeof conn.destroy === 'function') {
+    try {
+      conn.destroy();
+    } catch {
+      // Dropping is all that matters.
+    }
+    return;
+  }
+  void conn.disconnect().catch(() => undefined);
+}
+
 interface Waiter<C> {
   resolve: (conn: C) => void;
   reject: (err: Error) => void;
@@ -187,6 +257,7 @@ export class Pool<C extends PoolableConnection = Attachment, O extends PoolSetti
   private readonly idleTimeoutMs: number;
   private readonly validateOnAcquire: boolean;
   private readonly validateAfterIdleMs: number;
+  private readonly validateTimeoutMs: number;
   private readonly statementCacheMode: 'keep' | 'clear-on-release';
   private readonly resetOnRelease: boolean;
   /** Released connections whose session reset is still running (count toward `max`). */
@@ -217,6 +288,7 @@ export class Pool<C extends PoolableConnection = Attachment, O extends PoolSetti
     this.idleTimeoutMs = options.idleTimeoutMs ?? 60_000;
     this.validateOnAcquire = options.validateOnAcquire ?? true;
     this.validateAfterIdleMs = Math.max(0, options.validateAfterIdleMs ?? 1000);
+    this.validateTimeoutMs = Math.max(0, options.validateTimeoutMs ?? 5000);
     this.statementCacheMode = options.statementCache ?? 'keep';
     this.resetOnRelease = options.resetOnRelease ?? false;
   }
@@ -361,7 +433,7 @@ export class Pool<C extends PoolableConnection = Attachment, O extends PoolSetti
     const t0 = performance.now();
     return poolAcquireTracer.tracePromise(async () => {
       try {
-        const conn = await this.acquireUntraced();
+        const conn = await this.acquireUntraced(ctx);
         ctx.connection = this.infoOf(conn);
         ctx.stats = this.stats();
         this.checkedOutAt.set(conn, performance.now());
@@ -372,7 +444,7 @@ export class Pool<C extends PoolableConnection = Attachment, O extends PoolSetti
     }, ctx);
   }
 
-  private async acquireUntraced(): Promise<C> {
+  private async acquireUntraced(trace?: PoolAcquireTraceContext): Promise<C> {
     if (this.closed) throw new Error('Pool is closed');
     this.ensureSweep();
 
@@ -389,11 +461,22 @@ export class Pool<C extends PoolableConnection = Attachment, O extends PoolSetti
         continue;
       }
       if (this.validateOnAcquire && Date.now() - entry.since >= this.validateAfterIdleMs) {
+        let answered: boolean;
         try {
-          await entry.conn.ping();
+          answered = await settleWithin(entry.conn.ping(), this.validateTimeoutMs);
         } catch {
           this.inUse.delete(entry.conn);
           void entry.conn.disconnect().catch(() => undefined);
+          if (this.closed) break;
+          continue;
+        }
+        if (!answered) {
+          // No answer within validateTimeoutMs: presumed half-open. Drop it
+          // hard (a graceful detach would queue behind the unanswered ping);
+          // its slot is free again and this acquire moves on.
+          this.inUse.delete(entry.conn);
+          destroyConnection(entry.conn);
+          if (trace) trace.validateTimeouts = (trace.validateTimeouts ?? 0) + 1;
           if (this.closed) break;
           continue;
         }
@@ -468,9 +551,16 @@ export class Pool<C extends PoolableConnection = Attachment, O extends PoolSetti
     this.resetting.add(conn);
     const clear = this.statementCacheMode === 'clear-on-release';
     // newConnection() refused connections without resetSession.
-    conn.resetSession!({ clearStatementCache: clear }).then(
-      () => {
+    settleWithin(conn.resetSession!({ clearStatementCache: clear }), this.validateTimeoutMs).then(
+      (answered) => {
         this.resetting.delete(conn);
+        if (!answered) {
+          // The reset doubles as the liveness check: no answer in time →
+          // presumed half-open, dropped hard like a timed-out acquire ping.
+          destroyConnection(conn);
+          this.serveWaiters();
+          return;
+        }
         if (this.closed || !conn.isAlive) {
           void conn.disconnect().catch(() => undefined);
           this.serveWaiters();
