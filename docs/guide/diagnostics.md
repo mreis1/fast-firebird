@@ -109,11 +109,14 @@ answered, and `options` holds the transaction options (merged over
 
 ### `fast-firebird:pool:acquire` and `:release`
 
-Acquire: `{ database, host, port, max, waitMs?, connection?, stats? }`.
+Acquire: `{ database, host, port, max, waitMs?, connection?, stats?, validateTimeouts? }`.
 `waitMs` is the time from `acquire()` to a usable connection, or to the
 failure. It includes waiting for a free slot, opening a new connection and
 the liveness ping.
 `stats` holds the pool counters right after the checkout.
+`validateTimeouts` is set when this acquire dropped idle connections whose
+ping did not answer within `validateTimeoutMs` (presumed half-open; see
+[Pooling](./pooling#bounded-validation-validatetimeoutms)): their count.
 
 Release (plain channel, one synchronous message):
 `{ connection, heldMs?, stats }`. `heldMs` is set when the matching acquire

@@ -77,7 +77,7 @@ const { connect } = isNativeAvailable().available
 
 `createPool` is core's `Pool` with the native `connect` plugged in: same
 options (`min`, `max`, `acquireTimeoutMs`, `idleTimeoutMs`,
-`validateOnAcquire`, `validateAfterIdleMs`, `statementCache`) and the same
+`validateOnAcquire`, `validateAfterIdleMs`, `validateTimeoutMs`, `statementCache`) and the same
 `acquire` / `release` / `use` / `map` / `query` / `transaction` / `close` /
 `stats` behaviour. `acquire()` returns a `NativeAttachment`.
 
@@ -92,6 +92,7 @@ await pool.use(async (conn) => { /* conn: NativeAttachment */ });
 | Pool option or method | With native connections |
 |---|---|
 | `validateOnAcquire`, `validateAfterIdleMs` | Same: the borrow check is fbclient's `ping`. |
+| `validateTimeoutMs` | The pool stops waiting after the limit and never lends the connection, but fbclient's `ping` cannot be cancelled: the connection is **abandoned**, not closed. See [Known limitations](#known-limitations). |
 | `statementCache: 'keep'` / `'clear-on-release'`, `clearStatementCaches()` | Same: frees the native statement cache. A borrowed connection frees it after the operation it is running. |
 | `resetOnRelease` | Not supported: the first `acquire` rejects (no `resetSession()` yet). |
 | `pool.snapshot`, `pool.mapSnapshot` | Not available (type error; shared snapshots are core-only). |
@@ -170,3 +171,36 @@ matters more than throughput, use `fetchMode: 'async'`.
 
 Statement timeouts and `AbortSignal` cancellation work, through fbclient's
 cancel call.
+
+## Known limitations
+
+### A timed-out pool ping can only be abandoned
+
+The pool bounds its liveness check with `validateTimeoutMs` (default 5 s; see
+[Pooling](./pooling#bounded-validation-validatetimeoutms)). With core's wire
+connections an unanswered ping is ended by closing the socket. With native
+connections the socket belongs to fbclient and `IAttachment::ping` cannot be
+cancelled or interrupted from JavaScript, so when the limit expires the pool
+can only **abandon** the connection:
+
+| What happens | Detail |
+|---|---|
+| The pool stops waiting | `acquire()` moves on to the next idle connection or opens a new one, as with core. |
+| The connection is never lent | `isAlive` turns `false` at once; a ping that answers later changes nothing. |
+| The detach is deferred | `disconnect()` (rollback of open transactions, statement frees, `detach`) is queued behind the blocked ping and runs in the background once fbclient returns. Its errors are swallowed; nothing is rejected unhandled. |
+
+Side effects until fbclient gives up on the call, which on a half-open TCP
+connection is when the operating system times the connection out (TCP
+retransmission or keepalive limits: often minutes):
+
+| Resource | Held by the abandoned connection |
+|---|---|
+| libuv worker thread | One per blocked ping. The threadpool has 4 threads by default (`UV_THREADPOOL_SIZE`), shared with every async native call, `fs` and `dns.lookup`: several abandoned connections at once can starve them. Raise `UV_THREADPOOL_SIZE` if the network can drop many connections together. |
+| fbclient attachment handle and its status object | Not released until the call returns and the detach has run. |
+| Server side | The server keeps the attachment, and any locks its open transactions hold, until it notices the dead client itself (its own keepalive / `ConnectionTimeout` settings). |
+| The background detach | May itself block, then fail, on the same dead connection. |
+| Pool slot | **Not** held: the abandoned connection no longer counts toward `max`, so the process can briefly have more native attachments than `max`. |
+
+A blocked ping does not block the event loop (it runs on a worker thread).
+`validateTimeoutMs: 0` restores the unbounded wait. This limitation is
+inherent to the client library and is not planned to change.

@@ -1008,6 +1008,29 @@ export class NativeAttachment {
     });
   }
 
+  /**
+   * Abandon the attachment: `isAlive` turns false NOW and the detach is
+   * scheduled in the background. Synchronous, idempotent, never throws or
+   * rejects.
+   *
+   * LIMITATION — unlike core's `destroy()`, this cannot interrupt a call
+   * already blocked inside the client library (fbclient owns the socket, and
+   * e.g. `IAttachment::ping` cannot be cancelled). The scheduled detach
+   * (rollback of open transactions, statement frees, `detach`) queues behind
+   * that call, so until it returns — on a half-open TCP connection, typically
+   * when the OS TCP timeout/keepalive gives up, which can take minutes — the
+   * native handle, its status object and the libuv worker thread running
+   * the call stay busy, and the server keeps the attachment (and any locks
+   * its open transactions hold) until it notices the dead peer. The detach
+   * itself may then block or fail; failures are swallowed.
+   *
+   * Used by the pool when a liveness check exceeds `validateTimeoutMs`.
+   */
+  destroy(): void {
+    this.broken = true;
+    void this.disconnect().catch(() => undefined);
+  }
+
   async dropDatabase(): Promise<void> {
     this.assertOpen();
     this.detached = true;

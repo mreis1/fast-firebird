@@ -640,6 +640,25 @@ export class Attachment {
     return this.closing;
   }
 
+  /**
+   * Close the socket NOW, without a detach round trip and without waiting
+   * for the operation on the wire — the hard half of `disconnect({ timeoutMs
+   * })`. The running operation (if any) rejects with "Connection closed";
+   * the server rolls back the attachment's open work when it notices the
+   * dropped connection. Synchronous and idempotent; `isAlive` is false
+   * afterwards and a later `disconnect()` resolves at once.
+   *
+   * Used by the pool to drop a connection whose liveness check did not
+   * answer within `validateTimeoutMs` (a graceful disconnect would queue
+   * behind that unanswered request and hang just the same).
+   */
+  destroy(): void {
+    this.detached = true;
+    this.eventChannel?.closeAll();
+    this.eventChannel = null;
+    this.wire.close();
+  }
+
   /** Drops the attached database file on the server, then closes. */
   async dropDatabase(): Promise<void> {
     if (this.detached) throw new Error('Attachment already closed');
