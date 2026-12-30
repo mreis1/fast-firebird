@@ -145,6 +145,8 @@ What differs from core:
 | `fetchMode` | `'hybrid'` (default), `'async'` or `'sync'`; see below. |
 | `config` | Extra `firebird.conf`-style lines for this attachment (`isc_dpb_config`). |
 
+`noDBTriggers` works as in core (same DPB item, same
+[permission rules](./getting-started#attaching-without-database-triggers-nodbtriggers)).
 `wireCrypt`, `wireCompression` and `authPlugin`/`authPlugins` are passed to
 fbclient as configuration (`WireCrypt`, `WireCompression`, `AuthClient`).
 

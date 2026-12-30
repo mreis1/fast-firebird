@@ -651,3 +651,25 @@ changes. Native reports the same code and rawScale from getType/getScale.
 Open: selectable-procedure outputs (RDB$PROCEDURE_PARAMETERS) are not looked
 up; FB6 schema in the describe (item 33) gated on protocol >= 20.
 
+
+## Status 2026-12-30 — `noDBTriggers` connection option
+
+`noDBTriggers: true` adds `isc_dpb_no_db_triggers` (72, ibase.h; value byte 1,
+as gbak sends it; isql sends an int 1, the server reads `getInt() != 0`) to the
+attach DPB, in core (`protocol/attach.ts`) and native (`attachment.ts`).
+Same item as `isql -nodbtriggers` / `gbak -nodbtriggers`. Default false: the
+DPB is byte-for-byte unchanged (unit test). Flows through `ResolvedOptions`,
+so pool connections and `reconnect()` carry it (unit tests with a mocked
+transport, plus integration). No legacy alias (node-firebird only had the
+constant, no option).
+
+Verified on FB3/4/5/6 (core) and through fbclient (native, FB3/4/5/6):
+skips ON CONNECT / ON DISCONNECT / ON TRANSACTION START / COMMIT and DDL
+triggers (server: `ATT_no_db_triggers` checked in `EXE_execute_db_triggers`
+and the DDL trigger path); table triggers still fire. Permission: FB3 —
+SYSDBA, owner, or a user connected with role RDB$ADMIN (grant alone is not
+enough); FB4+ — system privilege IGNORE_DB_TRIGGERS (custom role verified,
+RDB$ADMIN verified, owner verified). A user without it is rejected with
+isc_adm_task_denied (335544788, SQLSTATE 28000); FB4+ adds "System privilege
+IGNORE_DB_TRIGGERS is missing". Never a silent fallback. ON TRANSACTION
+ROLLBACK not exercised by the tests (same server code path).

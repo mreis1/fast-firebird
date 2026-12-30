@@ -892,6 +892,27 @@ in configs shared across versions. FB6 support is tracked against the
 `firebirdsql/firebird:6-snapshot` image in CI (the same suite as FB3/4/5); a
 canary test watches for the arrival of upstream JSON support.
 
+## Attaching without database triggers (`noDBTriggers`)
+
+`noDBTriggers: true` attaches without firing database-level triggers
+(`isc_dpb_no_db_triggers`, as `isql -nodbtriggers` / `gbak -nodbtriggers`):
+ON CONNECT / ON DISCONNECT, ON TRANSACTION START / COMMIT / ROLLBACK and DDL
+triggers are skipped; table (DML) triggers still fire. Useful to read a
+database copy exactly as it is (comparison / audit tools), or to recover from
+a broken ON CONNECT trigger. Applies to pool connections and `reconnect()`.
+
+```ts
+const db = await connect({ host, database, user: 'SYSDBA', password, noDBTriggers: true });
+```
+
+**Permission required** — otherwise the connection is rejected
+(`isc_adm_task_denied`, SQLSTATE 28000), never opened with the triggers on:
+Firebird 3 — SYSDBA, the database owner, or a user connected with the
+`RDB$ADMIN` role; Firebird 4+ — the `IGNORE_DB_TRIGGERS` system privilege
+(`RDB$ADMIN` has it; `create role r set system privileges to
+IGNORE_DB_TRIGGERS; grant r to u;` then connect with `role: 'R'`). See the
+[getting-started guide](docs/guide/getting-started.md#attaching-without-database-triggers-nodbtriggers).
+
 ## Authentication, encryption & compression
 
 `wireCrypt` is `'enabled'` by default (`'required'` / `'disabled'`

@@ -26,6 +26,18 @@ are versioned together. Each version is also a GitHub Release.
   `domain` and `declaredCharset` to columns that come from a table or view.
   Costs one extra statement per call; nothing is cached. Works with
   `@fast-firebird/native` too.
+- **`noDBTriggers` connection option**: attach without firing database-level
+  triggers (`isc_dpb_no_db_triggers`, as `isql -nodbtriggers` /
+  `gbak -nodbtriggers`): ON CONNECT / ON DISCONNECT, ON TRANSACTION START /
+  COMMIT / ROLLBACK and DDL triggers are skipped; table triggers still fire.
+  For reading a database copy exactly as it is, or recovering from a broken
+  ON CONNECT trigger. Applies to pool connections and `reconnect()`; default
+  `false` leaves the attach packet unchanged. **Needs a permission**:
+  Firebird 3 — SYSDBA, the database owner or the `RDB$ADMIN` role (used on
+  connect); Firebird 4+ — the `IGNORE_DB_TRIGGERS` system privilege
+  (`RDB$ADMIN` has it, a custom role can be given it). Without it the server
+  rejects the connection (`isc_adm_task_denied`, SQLSTATE 28000). Also in
+  `@fast-firebird/native`.
 
 ### Changed
 

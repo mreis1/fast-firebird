@@ -126,6 +126,7 @@ const DPB = {
   sql_role_name: 60,
   sql_dialect: 63,
   set_db_charset: 68,
+  no_db_triggers: 72,
   utf8_filename: 77,
   config: 87,
   session_time_zone: 91,
@@ -180,7 +181,8 @@ function configLines(raw: NativeConnectInput): string {
   return lines.join('\n');
 }
 
-function buildDpb(raw: NativeConnectInput, opts: ResolvedOptions, forCreate: boolean): Buffer {
+/** @internal Exported for unit tests. */
+export function buildDpb(raw: NativeConnectInput, opts: ResolvedOptions, forCreate: boolean): Buffer {
   const pb = new ParamBuffer(DPB.version1);
   pb.bytes(DPB.utf8_filename, Buffer.alloc(0));
   pb.string(DPB.lc_ctype, opts.charset);
@@ -188,6 +190,10 @@ function buildDpb(raw: NativeConnectInput, opts: ResolvedOptions, forCreate: boo
   if (raw.password !== undefined || raw.host) pb.string(DPB.password, opts.password);
   if (opts.role) pb.string(DPB.sql_role_name, opts.role);
   if (opts.sessionTimeZone) pb.string(DPB.session_time_zone, opts.sessionTimeZone);
+  // isc_dpb_no_db_triggers (isql/gbak -nodbtriggers). The server rejects the
+  // attach without the right: FB3 — SYSDBA, owner or RDB$ADMIN role; FB4+ —
+  // the IGNORE_DB_TRIGGERS system privilege. See core's `noDBTriggers` TSDoc.
+  if (opts.noDBTriggers) pb.byte(DPB.no_db_triggers, 1);
   pb.int32(DPB.connect_timeout, Math.max(1, Math.ceil(opts.connectTimeoutMs / 1000)));
   const cfg = configLines(raw);
   if (cfg) pb.string(DPB.config, cfg);

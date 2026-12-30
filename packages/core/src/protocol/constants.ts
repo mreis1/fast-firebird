@@ -166,6 +166,8 @@ export const enum Dpb {
   sql_dialect = 63,
   set_db_charset = 68,
   process_id = 71,
+  /** isc_dpb_no_db_triggers (ibase.h): skip database-level triggers for this attachment. */
+  no_db_triggers = 72,
   process_name = 74,
   utf8_filename = 77,
   client_version = 80,
