@@ -122,6 +122,20 @@ export function sqlTypeName(c: NativeColumn): string {
 }
 
 /**
+ * The sub-type and scale exactly as the server described them on the wire,
+ * so `ColumnInfo.subType` / `rawScale` match the wire driver. fbclient's
+ * remote metadata (StatementMetadata.cpp) moves them into the charset: for
+ * CHAR/VARCHAR `charSet = subType; subType = 0`, for every BLOB `charSet =
+ * scale; scale = 0`. Undo that here (metadata only: the readers/writers keep
+ * the OO API values). Type codes already come without the nullable bit.
+ */
+function wireSubTypeScale(c: NativeColumn): { subType: number; scale: number } {
+  if (isTextType(c.type) && c.subType === 0) return { subType: c.charset, scale: c.scale };
+  if (c.type === T.BLOB && c.scale === 0) return { subType: c.subType, scale: c.charset };
+  return { subType: c.subType, scale: c.scale };
+}
+
+/**
  * Describe-derived `ColumnInfo` fields (core's derivation), built once per
  * statement: keyed by the statement's outputs array.
  */
@@ -136,8 +150,7 @@ export function columnMetas(cols: NativeColumn[]): Omit<ColumnInfo, 'name'>[] {
       describeColumn({
         type: c.type,
         nullable: c.nullable,
-        subType: c.subType,
-        scale: c.scale,
+        ...wireSubTypeScale(c),
         length: c.length,
         charsetId: c.charset,
         field: c.field,

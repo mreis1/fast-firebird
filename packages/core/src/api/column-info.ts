@@ -27,11 +27,23 @@ export interface ColumnInfo {
   /**
    * Friendly SQL type name: VARCHAR, INTEGER, NUMERIC, BLOB SUB_TYPE TEXT, …
    * Kept exactly as in earlier releases (no length/precision); see
-   * {@link ColumnInfo.sqlType} for the full declaration text.
+   * {@link ColumnInfo.typeDeclaration} for the full declaration text and
+   * {@link ColumnInfo.sqlType} for the raw type code.
    */
   type: string;
   nullable: boolean;
 
+  /**
+   * Raw Firebird SQL type code exactly as the server described it (XSQLVAR
+   * `sqltype`), WITHOUT the nullable bit — that is {@link nullable}. So a
+   * nullable and a NOT NULL column of the same type report the same code.
+   * Examples: 448 VARCHAR, 452 CHAR, 500 SMALLINT, 496 INTEGER, 580 BIGINT
+   * (and NUMERIC/DECIMAL stored as INT64), 32752 INT128, 482 FLOAT, 480
+   * DOUBLE PRECISION, 570 DATE, 560 TIME, 510 TIMESTAMP, 520 BLOB, 32764
+   * BOOLEAN. Together with {@link subType}, {@link rawScale} and
+   * {@link length} this is the complete wire describe of the column.
+   */
+  sqlType: number;
   /**
    * Full SQL type text: `VARCHAR(50)`, `CHAR(10)`, `NUMERIC(18,2)`,
    * `DECIMAL(?,2)`, `BLOB SUB_TYPE BINARY`, `DECFLOAT(34)`, `TIMESTAMP WITH
@@ -39,7 +51,7 @@ export interface ColumnInfo {
    * of NUMERIC/DECIMAL is not on the wire: it renders as `?` unless known
    * (`columnMetadata: 'catalog'` on a table/view column).
    */
-  sqlType: string;
+  typeDeclaration: string;
   /**
    * Byte length of the value as the server sends it (Firebird `sqllen`):
    * for CHAR/VARCHAR this is characters × bytes-per-char of {@link charset}
@@ -55,10 +67,17 @@ export interface ColumnInfo {
    * Digits after the decimal point, SQL style (always >= 0): 2 for
    * `NUMERIC(9,2)`, 0 for INTEGER/BIGINT. Only set for the exact numeric
    * types (SMALLINT, INTEGER, BIGINT, INT128, NUMERIC, DECIMAL). Firebird
-   * itself stores the NEGATED value (`-2`); the raw describe stays available
-   * through `PreparedStatement.outputs[i].scale`.
+   * itself describes the NEGATED value (`-2`): that is {@link rawScale}.
    */
   scale?: number;
+  /**
+   * The scale exactly as the server described it (XSQLVAR `sqlscale`), never
+   * corrected and always present: `-2` for `NUMERIC(9,2)`, `0` for an
+   * INTEGER, and for BLOB SUB_TYPE TEXT the charset id the server puts in
+   * that slot. For consumers that need the exact wire describe, e.g. to
+   * rebuild `NUMERIC(p,s)` or cross-check byte lengths.
+   */
+  rawScale: number;
   /**
    * Total significant digits. Known from the type for DECFLOAT (16 / 34);
    * for NUMERIC/DECIMAL only with `columnMetadata: 'catalog'` on a column
@@ -187,7 +206,7 @@ function isExactDecimal(d: { type: number; subType: number; scale: number }): bo
   return isIntegerType(d.type) && (d.scale < 0 || d.subType === 1 || d.subType === 2);
 }
 
-/** Full SQL type text for a column (see {@link ColumnInfo.sqlType}). */
+/** Full SQL type text for a column (see {@link ColumnInfo.typeDeclaration}). */
 export function renderSqlType(
   d: { type: number; subType: number; scale: number },
   charLength: number | undefined,
@@ -224,6 +243,9 @@ export function wireCharsetId(d: { type: number; subType: number; scale: number 
  * per statement and copied per run. Zero round trips.
  */
 export function describeColumn(d: ColumnDescribe): Omit<ColumnInfo, 'name'> {
+  // Both transports already hand over the type with the nullable bit clear;
+  // guard anyway so `sqlType` can never carry it.
+  if (d.type & 1) d = { ...d, type: d.type & ~1 };
   const isText = d.type === T.TEXT || d.type === T.VARYING;
   const hasCharset = isText || (d.type === T.BLOB && d.subType === 1);
   let charset: string | undefined;
@@ -241,10 +263,12 @@ export function describeColumn(d: ColumnDescribe): Omit<ColumnInfo, 'name'> {
     relation: d.relation,
     type: columnTypeName(d),
     nullable: d.nullable,
-    sqlType: renderSqlType(d, charLength, precision),
+    sqlType: d.type,
+    typeDeclaration: renderSqlType(d, charLength, precision),
     length: d.length,
     subType: d.subType,
     scale: isIntegerType(d.type) ? (d.scale === 0 ? 0 : -d.scale) : undefined,
+    rawScale: d.scale,
     precision,
     charset,
     charLength,
@@ -289,7 +313,7 @@ const CATALOG_INTEGER_TYPES = new Set([7, 8, 16, 26]);
 
 /**
  * Merge catalog rows (from {@link catalogSql}, array mode) into `columns`
- * in place: precision (+ re-rendered `sqlType`) for NUMERIC/DECIMAL,
+ * in place: precision (+ re-rendered `typeDeclaration`) for NUMERIC/DECIMAL,
  * `domain` for user domains, `declaredCharset` for text. A relation.field
  * that matches more than one catalog row (FB6: the same relation name in two
  * schemas, or two same-named domains) is left untouched — the wire describe
@@ -317,10 +341,10 @@ export function applyCatalog(columns: ColumnInfo[], rows: readonly unknown[][]):
       ftype != null && CATALOG_INTEGER_TYPES.has(ftype) &&
       prec != null && prec > 0 &&
       -(scale ?? 0) === c.scale &&
-      /^(NUMERIC|DECIMAL)\(/.test(c.sqlType)
+      /^(NUMERIC|DECIMAL)\(/.test(c.typeDeclaration)
     ) {
       c.precision = prec;
-      c.sqlType = c.sqlType.replace(/\(\?,/, `(${prec},`);
+      c.typeDeclaration = c.typeDeclaration.replace(/\(\?,/, `(${prec},`);
     }
   }
 }

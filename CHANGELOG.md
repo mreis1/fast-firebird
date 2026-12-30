@@ -8,17 +8,21 @@ are versioned together. Each version is also a GitHub Release.
 ### Added
 
 - **Full result metadata in `QueryResult.columns`**: every `ColumnInfo` now
-  also has `sqlType` (`VARCHAR(50)`, `CHAR(10)`, `NUMERIC(?,2)`,
-  `DECFLOAT(34)`, `BLOB SUB_TYPE BINARY`, …), `length` (bytes on the wire),
-  `subType`, `scale` (SQL sign: `2` for `NUMERIC(9,2)`; Firebird's raw `-2` is
-  still in `PreparedStatement.outputs`), `precision` (DECFLOAT), `charset`
+  also has `typeDeclaration` (`VARCHAR(50)`, `CHAR(10)`, `NUMERIC(?,2)`,
+  `DECFLOAT(34)`, `BLOB SUB_TYPE BINARY`, …), the raw wire describe exactly
+  as the server sent it — `sqlType` (the numeric type code without the
+  nullable bit, e.g. `580`), `subType`, `rawScale` (e.g. `-2` for
+  `NUMERIC(9,2)`; the charset id for a text blob) and `length` (bytes on the
+  wire) — for consumers that need the exact describe, e.g. to rebuild
+  `NUMERIC(p,s)` or cross-check byte lengths; plus `scale` (SQL sign: `2` for
+  `NUMERIC(9,2)`), `precision` (DECFLOAT), `charset`
   (the charset the value arrives in), `charLength`, `alias`, `owner` and
   `relationAlias`. They come from the prepare describe: no extra round trip.
   `type` is unchanged. Also in `@fast-firebird/native`, which never sets
   `relationAlias`.
 - **`columnMetadata: 'catalog'`** query option: reads `RDB$RELATION_FIELDS` /
   `RDB$FIELDS` in the query's own transaction (no new transaction, no commit)
-  to add NUMERIC/DECIMAL `precision` (so `sqlType` becomes `NUMERIC(10,2)`),
+  to add NUMERIC/DECIMAL `precision` (so `typeDeclaration` becomes `NUMERIC(10,2)`),
   `domain` and `declaredCharset` to columns that come from a table or view.
   Costs one extra statement per call; nothing is cached. Works with
   `@fast-firebird/native` too.
