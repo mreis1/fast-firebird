@@ -18,6 +18,11 @@ export type NativePool = Pool<NativeAttachment, NativePoolOptions>;
  * - `pool.snapshot` / `pool.mapSnapshot` are core-only (type error here);
  * - `close({ timeoutMs })`: the native disconnect waits for the running call,
  *   the timeout is not applied;
+ * - `validateTimeoutMs`: fbclient's ping cannot be cancelled, so a connection
+ *   whose ping exceeds the limit is abandoned (never lent, detached in the
+ *   background once the blocked call returns), not closed — its native
+ *   handle and a libuv worker thread stay busy until the OS times the TCP
+ *   connection out (see `NativeAttachment.destroy`);
  * - diagnostics payloads describe the connection from the pool options, with
  *   `protocolVersion: 0` (the client library does not expose it).
  */
