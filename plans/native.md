@@ -157,7 +157,7 @@ connector means core's wire `connect`, so every existing call is unchanged.
                        pool.ts only touches PoolableConnection:
                        isAlive, ping, disconnect, clearStatementCache,
                        query/queryOne/run/execute/executeBatch/transaction/startTransaction,
-                       optional: resetSession, supportsSessionReset, protocolVersion, diagnosticsInfo
+                       optional: destroy, resetSession, supportsSessionReset, protocolVersion, diagnosticsInfo
 ```
 
 | Interface member | Core `Attachment` | `NativeAttachment` | Pool behaviour when absent |
@@ -165,6 +165,7 @@ connector means core's wire `connect`, so every existing call is unchanged.
 | `isAlive` | socket open, not detached, wire not broken | not detached, no connection-loss error seen (new `broken` flag set in `call`) | required |
 | `ping`, `disconnect`, `clearStatementCache` | op_ping, detach (honours `timeoutMs`), deferred frees + ping | `IAttachment::ping`, detach (ignores `timeoutMs`), frees under the op lock | required |
 | `query`…`transaction`, `startTransaction` | yes | yes | required; `pool.transaction`'s `tx` type is `Awaited<ReturnType<C['startTransaction']>>`, `pool.executeBatch` takes `Parameters<C['executeBatch']>` |
+| `destroy` | closes the socket now (pending read rejects) | abandons: `broken` + background `disconnect()` queued behind the running fbclient call | background `disconnect()` (used when a liveness check exceeds `validateTimeoutMs`) |
 | `resetSession` / `supportsSessionReset` | FB4+ | absent | `resetOnRelease: true` → the first acquire rejects ("not supported by this connection type") |
 | lazy cache drop (`session.cache.clear()`) | used (frees ride the next packet) | absent | falls back to the async `clearStatementCache()` (serialized by the native op lock) |
 | `diagnosticsInfo` | yes | absent | built from the pool options, `protocolVersion: 0`; host `''` / port `0` when the options have no host |
@@ -175,6 +176,23 @@ extra property read at connect; diagnostics lookups only run with a
 subscriber). Core unit tests: `test/unit/pool-connector.test.ts` (fake
 connection, type-level checks); native: `test/pool.test.ts` (11 tests per
 target, remote fb3–fb6 + embedded).
+
+### Known limitations
+
+- **`validateTimeoutMs` can only abandon (2026-12-30).** Core's pool bounds
+  its liveness check (`ping` on acquire, `resetSession` on release) with
+  `validateTimeoutMs` (default 5000) and then calls the optional
+  `PoolableConnection.destroy()`. Core's `Attachment.destroy()` closes the
+  socket, failing the pending read. `NativeAttachment.destroy()` cannot: fbclient's
+  `IAttachment::ping` is not cancellable, so it only sets `broken` (so
+  `isAlive` is false) and queues `disconnect()` behind the blocked call. Until
+  the OS times the TCP connection out, the abandoned attachment keeps a libuv
+  worker thread (default pool of 4), its native handle, and its server-side
+  attachment/locks. It no longer counts toward `max`. Detach may then block or
+  fail; errors are swallowed. Unit-tested with a fake `IAttachment`
+  (`test/pool-abandon.test.ts`); not reproduced against a real half-open
+  fbclient connection. Documented in `docs/guide/native.md`, "Known
+  limitations". Not planned to change.
 
 ## Lazy blobs
 

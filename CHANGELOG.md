@@ -23,6 +23,27 @@ are versioned together. Each version is also a GitHub Release.
   Costs one extra statement per call; nothing is cached. Works with
   `@fast-firebird/native` too.
 
+### Changed
+
+- **Pool liveness checks are now bounded: `validateTimeoutMs`, default
+  5000 ms.** The ping on acquire (`validateOnAcquire`) and the
+  `ALTER SESSION RESET` on release (`resetOnRelease`) used to wait without a
+  limit, so a half-open idle connection (server gone, NAT entry dropped, no
+  RST) hung `acquire()` until `socketTimeoutMs`, i.e. forever by default. A
+  check that does not answer in time now drops the connection hard
+  (socket closed, no detach round trip) and `acquire()` moves on to the next
+  idle connection or opens a new one. A late answer never lends that
+  connection. `validateTimeoutMs: 0` restores the unbounded wait. The
+  `fast-firebird:pool:acquire` trace context gains `validateTimeouts`.
+- New `Attachment.destroy()`: closes the socket immediately, without a
+  detach and without waiting for the operation on the wire. The pool uses it
+  through the new optional `PoolableConnection.destroy()`.
+- `@fast-firebird/native`: `NativeAttachment.destroy()` can only abandon the
+  connection, because fbclient's ping cannot be cancelled: the detach runs
+  in the background once the blocked call returns, and the native handle and
+  a libuv worker thread stay busy until then. See the native guide, "Known
+  limitations".
+
 ## 0.3.0 (2026-12-21)
 
 Correctness fixes found while reviewing node-firebird's recent history, exact

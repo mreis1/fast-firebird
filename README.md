@@ -634,7 +634,9 @@ Each pooled connection is a full `Attachment` with its own statement cache, so
 warm statements survive across acquire/release (acquire is LIFO — the warmest
 connection is handed out next). The pool enforces `max` concurrency, validates
 connections with `op_ping` on borrow, evicts idle connections down to `min`,
-and times out `acquire` when saturated.
+and times out `acquire` when saturated. The borrow ping is bounded by
+`validateTimeoutMs` (default 5000 ms): a half-open idle connection that never
+answers is closed hard and replaced instead of hanging `acquire()`.
 
 For DDL-heavy deployments (apps that migrate themselves, admin tools),
 `statementCache: 'clear-on-release'` frees each connection's cached statements
